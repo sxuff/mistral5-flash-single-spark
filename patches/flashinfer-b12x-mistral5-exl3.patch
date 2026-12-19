@@ -1,0 +1,3976 @@
+diff --git a/flashinfer/experimental/b12x/_lib/intrinsics/trellis.py b/flashinfer/experimental/b12x/_lib/intrinsics/trellis.py
+index 0089eb57..8a3a107c 100644
+--- a/flashinfer/experimental/b12x/_lib/intrinsics/trellis.py
++++ b/flashinfer/experimental/b12x/_lib/intrinsics/trellis.py
+@@ -88,7 +88,7 @@ def trellis_align_stream_u32x2(z0, z1, z2, shift, word_delta, *, loc=None, ip=No
+ 
+ @dsl_user_op
+ def packed_decode_trellis_mul1_e4m3_to_e4m3x8(
+-    win_a, win_b, bits: int = 3, *, loc=None, ip=None
++    win_a, win_b, bits: int | float = 3, *, loc=None, ip=None
+ ):
+     """Decode eight MUL1-E4M3 trellis windows to two packed FP8 words.
+ 
+@@ -98,15 +98,20 @@ def packed_decode_trellis_mul1_e4m3_to_e4m3x8(
+     decoder, this primitive never widens the reconstructed values after the
+     encoder-defined E4M3 rounding step.
+ 
+-    ``bits`` is a trace-time specialization. ``lut_e4m3`` uses only K2/K3/K4,
+-    whose four-window spans fit in each supplied 32-bit funnel window.
++    ``bits`` is a trace-time specialization supporting integer K2/K3/K4 and
++    half-bit K1.5/K2.5/K3.5 whose four-window spans fit in each 32-bit funnel window.
+     """
+     try:
+-        bits = normalize_trellis_bits(bits, allowed=(2, 3, 4))
++        bits = normalize_trellis_bits(bits, allowed=(1.5, 2, 2.5, 3, 3.5, 4))
+     except ValueError as exc:
+         raise ValueError(
+-            f"unsupported MUL1-E4M3 trellis bitrate {bits!r}; expected 2, 3, or 4"
++            f"unsupported MUL1-E4M3 trellis bitrate {bits!r}; expected one of (1.5, 2, 2.5, 3, 3.5, 4)"
+         ) from exc
++    if is_half_bit_trellis(bits):
++        ka = int(bits)
++        b1, b2, b3 = ka + 1, 2 * ka + 1, 3 * ka + 2
++    else:
++        b1, b2, b3 = bits, 2 * bits, 3 * bits
+     asm = """
+         {
+             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7;
+@@ -152,9 +157,9 @@ def packed_decode_trellis_mul1_e4m3_to_e4m3x8(
+         """
+     asm = (
+         asm.replace("__MUL1__", f"{_TRELLIS_MUL1:#010x}")
+-        .replace("__B1__", str(bits))
+-        .replace("__B2__", str(2 * bits))
+-        .replace("__B3__", str(3 * bits))
++        .replace("__B1__", str(b1))
++        .replace("__B2__", str(b2))
++        .replace("__B3__", str(b3))
+     )
+     result = llvm.inline_asm(
+         llvm.StructType.get_literal([T.i32(), T.i32()]),
+diff --git a/flashinfer/experimental/b12x/moe/_shared/execution.py b/flashinfer/experimental/b12x/moe/_shared/execution.py
+index a46dc611..8c83e5ee 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/execution.py
++++ b/flashinfer/experimental/b12x/moe/_shared/execution.py
+@@ -332,6 +332,7 @@ class MoEWeightPreparationPlan:
+     scale_layouts: frozenset[PreparedScaleLayout]
+     storage_policy: WeightStoragePolicy
+     trellis_bits: int | float | None = None
++    fc2_trellis_bits: int | float | None = None
+     trellis_tile_config: tuple[int, int, int, int] | None = None
+     intermediate_hadamard: bool = False
+     # Trellis declarations used by preparation and private kernel planning.
+@@ -376,6 +377,11 @@ class MoEWeightPreparationPlan:
+                 if self.trellis_bits is None
+                 else _normalize_trellis_bits(self.trellis_bits)
+             )
++            fc2_bits = (
++                bits
++                if self.fc2_trellis_bits is None
++                else _normalize_trellis_bits(self.fc2_trellis_bits)
++            )
+             codebook = (
+                 None
+                 if self.trellis_codebook is None
+@@ -398,7 +404,12 @@ class MoEWeightPreparationPlan:
+                     f"trellismx declares the procedural NPK codebook; got {codebook!r}"
+                 )
+             _validate_trellis_codebook_bits(codebook, bits)
+-            if _is_half_bit_trellis(bits) and self.quant_modes != frozenset({"w4a16"}):
++            _validate_trellis_codebook_bits(codebook, fc2_bits)
++            if fc2_bits != bits and codebook != "mul1":
++                raise ValueError(
++                    f"asymmetric fc2_trellis_bits={fc2_bits} requires mul1, got {codebook!r}"
++                )
++            if (_is_half_bit_trellis(bits) or _is_half_bit_trellis(fc2_bits)) and self.quant_modes != frozenset({"w4a16"}):
+                 raise ValueError(
+                     f"half-bit Trellis rate {bits} bpw requires W4A16-only quant_modes, "
+                     f"got {sorted(self.quant_modes)!r}"
+@@ -420,6 +431,7 @@ class MoEWeightPreparationPlan:
+                     "trellis_tile_config must contain four positive multiples of 16"
+                 )
+             object.__setattr__(self, "trellis_bits", bits)
++            object.__setattr__(self, "fc2_trellis_bits", fc2_bits)
+             object.__setattr__(self, "trellis_tile_config", tile_config)
+             granularity = (
+                 "uniform"
+@@ -885,6 +897,7 @@ def plan_moe_weight_preparation(
+     intermediate_size: int,
+     w4a16_layout: PreparedWeightLayout | str | None = None,
+     trellis_bits: int | float | None = None,
++    fc2_trellis_bits: int | float | None = None,
+     trellis_tile_config: tuple[int, int, int, int] | None = None,
+     intermediate_hadamard: bool | None = None,
+     trellis_codebook: str | None = None,
+@@ -1095,9 +1108,9 @@ def plan_moe_weight_preparation(
+             )
+             continue
+         if spec.quant_mode == "w4a16":
+-            if spec.activation == "clamped_relu2":
++            if spec.activation == "clamped_relu2" and source_format not in _TRELLIS_SOURCE_FORMATS:
+                 raise ValueError(
+-                    "W4A16 preparation does not support activation='clamped_relu2'"
++                    "W4A16 preparation supports activation='clamped_relu2' only for trellis sources"
+                 )
+             if source_format == "nrv1":
+                 if spec.io_dtype != "bfloat16" or spec.activation != "relu2":
+@@ -1149,8 +1162,10 @@ def plan_moe_weight_preparation(
+                 scale_layouts.add(PreparedScaleLayout.MMA_PACKED)
+                 continue
+             if source_format in _TRELLIS_SOURCE_FORMATS:
+-                if spec.activation not in {"silu", "situ"}:
+-                    raise ValueError("Trellis W4A16 currently requires silu or situ")
++                if spec.activation not in {"silu", "situ", "clamped_relu2", "relu2"}:
++                    raise ValueError(
++                        "Trellis W4A16 currently requires silu, situ, relu2, or clamped_relu2"
++                    )
+                 if requested_w4a16_layout not in {
+                     None,
+                     PreparedWeightLayout.TRELLIS_NATIVE,
+@@ -1261,6 +1276,7 @@ def plan_moe_weight_preparation(
+         scale_layouts=frozenset(scale_layouts),
+         storage_policy=storage_policy,
+         trellis_bits=trellis_bits,
++        fc2_trellis_bits=fc2_trellis_bits,
+         trellis_tile_config=trellis_tile_config,
+         intermediate_hadamard=intermediate_hadamard,
+         trellis_codebook=trellis_codebook,
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/exl3_mul1_mxfp8_moe.py b/flashinfer/experimental/b12x/moe/_shared/kernels/exl3_mul1_mxfp8_moe.py
+new file mode 100644
+index 00000000..1e740e10
+--- /dev/null
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/exl3_mul1_mxfp8_moe.py
+@@ -0,0 +1,1610 @@
++"""16-warp (8N x 2K) Blackwell MXFP8 Tensor-Core MoE prefill engine for non-gated EXL3 MUL1.
++
++v2 High-Throughput Tile-N256 Architecture:
++  - ``tile_n = 256`` for BOTH FC1 (I=7168 -> 28 tiles) and FC2 (H=1536 -> 6 tiles):
++    halves activation/intermediate DRAM reads, doubles contiguous weight burst width
++    to 1024 B across warp_n, and doubles memory-level parallelism per CTA.
++  - ZERO B SMEM, ZERO LUT SMEM (pure register MUL1->E4M3 PTX decode supporting K2 & K1.5).
++  - Compact 17 KiB SMEM (stages=2) enabling multi-CTA occupancy on GB10's 48 SMs.
++  - Fused epilogues:
++      FC1: K-reduce -> H128 -> * w1_svh[e] -> clamped_relu2 -> * w2_suh[e] -> H128 -> MXFP8-perm.
++      FC2: K-reduce -> H128 -> * w2_svh[e] * topk_weight -> FP32 global atomic scatter-add.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++import os
++
++import cuda.bindings.driver as cuda
++import cutlass
++import cutlass.cute as cute
++from cutlass._mlir.dialects import llvm
++from cutlass.cutlass_dsl import Float32, Int32, Int64, T, Uint32, dsl_user_op
++import torch
++
++from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
++from b12x._lib.intrinsics.atomics import (
++    ld_shared_f32,
++    ld_shared_i32_relaxed,
++    ld_shared_u32,
++    ld_shared_v4_f32,
++    st_shared_f32,
++    st_shared_i32,
++    st_shared_v4_f32,
++)
++from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
++from b12x._lib.intrinsics.conversion import (
++    cvt_f32x4_to_e4m3x4,
++    pow2_ceil_ue8m0,
++    ue8m0_to_output_scale,
++)
++from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
++from b12x._lib.intrinsics.memory import (
++    cp_async4_shared_global,
++    cp_async_u32_shared_global,
++    get_ptr_as_int64,
++    ld_global_nc_u32,
++    ld_shared_v2_u32,
++    shared_ptr_to_u32,
++)
++from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
++from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
++from b12x._lib.intrinsics.trellis import packed_decode_trellis_mul1_e4m3_to_e4m3x8
++from b12x._lib.utils.device import current_cuda_stream, get_num_sm
++from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
++from b12x.moe._shared.kernels.trellis_ring import (
++    trellis256_half_lane_geom_bits,
++    trellis256_lane_geom_bits,
++)
++from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
++from b12x.moe._shared.trellis_codebooks import (
++    MUL1,
++    is_half_bit_trellis,
++    normalize_trellis_bits,
++    trellis_tile_u32,
++)
++
++RELU2 = "relu2"
++
++
++def exl3_mul1_mxfp8_prefill_min_m() -> int:
++    raw = os.environ.get("MISTRAL5_EXL3_MOE_MXFP8_MIN_M", "1024").strip()
++    try:
++        v = int(raw)
++    except ValueError:
++        return 1024
++    return v if v > 0 else (1 << 30)
++
++
++@dsl_user_op
++def _st_shared_v2_f32(addr: Int32, v0: Float32, v1: Float32, *, loc=None, ip=None):
++    llvm.inline_asm(
++        None,
++        [
++            Int32(addr).ir_value(loc=loc, ip=ip),
++            Float32(v0).ir_value(loc=loc, ip=ip),
++            Float32(v1).ir_value(loc=loc, ip=ip),
++        ],
++        "st.shared.v2.f32 [$0], {$1, $2};",
++        "r,f,f",
++        has_side_effects=True,
++        is_align_stack=False,
++        asm_dialect=llvm.AsmDialect.AD_ATT,
++        loc=loc,
++        ip=ip,
++    )
++
++
++@dsl_user_op
++def _ld_shared_v2_f32(addr: Int32, *, loc=None, ip=None):
++    res = llvm.inline_asm(
++        llvm.StructType.get_literal([T.f32(), T.f32()]),
++        [Int32(addr).ir_value(loc=loc, ip=ip)],
++        "ld.shared.v2.f32 {$0, $1}, [$2];",
++        "=f,=f,r",
++        has_side_effects=True,
++        is_align_stack=False,
++        asm_dialect=llvm.AsmDialect.AD_ATT,
++        loc=loc,
++        ip=ip,
++    )
++    return (
++        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
++        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
++    )
++
++
++@dsl_user_op
++def _red_add_global_v2_f32(ptr: Int64, v0: Float32, v1: Float32, *, loc=None, ip=None):
++    llvm.inline_asm(
++        None,
++        [
++            Int64(ptr).ir_value(loc=loc, ip=ip),
++            Float32(v0).ir_value(loc=loc, ip=ip),
++            Float32(v1).ir_value(loc=loc, ip=ip),
++        ],
++        "red.relaxed.gpu.global.add.v2.f32 [$0], {$1, $2};",
++        "l,f,f",
++        has_side_effects=True,
++        is_align_stack=False,
++        asm_dialect=llvm.AsmDialect.AD_ATT,
++        loc=loc,
++        ip=ip,
++    )
++
++
++@cute.jit
++def _warp_sum_i32(val: Int32) -> Int32:
++    val = val + cute.arch.shuffle_sync_bfly(val, offset=16)
++    val = val + cute.arch.shuffle_sync_bfly(val, offset=8)
++    val = val + cute.arch.shuffle_sync_bfly(val, offset=4)
++    val = val + cute.arch.shuffle_sync_bfly(val, offset=2)
++    val = val + cute.arch.shuffle_sync_bfly(val, offset=1)
++    return val
++
++
++@cute.jit
++def _load_trellis_k32_raw_u32(
++    w_u32: cute.Tensor,
++    base0_gmem: Int64,
++    k16_stride_u32: Int64,
++    lane: Int32,
++    tile_words: cutlass.Constexpr[int],
++) -> Uint32:
++    half_lane = lane & Int32(15)
++    is_k1 = lane >> Int32(4)
++    if cutlass.const_expr(tile_words == 16):
++        idx = base0_gmem + Int64(is_k1) * k16_stride_u32 + Int64(half_lane)
++        return ld_global_nc_u32(get_ptr_as_int64(w_u32, idx))
++    else:
++        val = Uint32(0)
++        if half_lane < Int32(tile_words):
++            idx = base0_gmem + Int64(is_k1) * k16_stride_u32 + Int64(half_lane)
++            val = ld_global_nc_u32(get_ptr_as_int64(w_u32, idx))
++        return val
++
++
++@cute.jit
++def _decode_mul1_k32_pair_k2(
++    raw_b: Uint32,
++    lane: Int32,
++    ia: Int32,
++    ib: Int32,
++    s2: Int32,
++):
++    a0 = Uint32(cute.arch.shuffle_sync(raw_b, ia))
++    b0 = Uint32(cute.arch.shuffle_sync(raw_b, ib))
++    m0 = (Int64(a0) << Int64(32)) | Int64(b0)
++    wa0 = Uint32(m0 >> Int64(s2))
++    wb0 = Uint32(m0 >> Int64(s2 + Int32(8)))
++    e0_lo, e0_hi = packed_decode_trellis_mul1_e4m3_to_e4m3x8(wa0, wb0, 2)
++
++    a1 = Uint32(cute.arch.shuffle_sync(raw_b, ia + Int32(16)))
++    b1 = Uint32(cute.arch.shuffle_sync(raw_b, ib + Int32(16)))
++    m1 = (Int64(a1) << Int64(32)) | Int64(b1)
++    wa1 = Uint32(m1 >> Int64(s2))
++    wb1 = Uint32(m1 >> Int64(s2 + Int32(8)))
++    e1_lo, e1_hi = packed_decode_trellis_mul1_e4m3_to_e4m3x8(wa1, wb1, 2)
++
++    c = lane & Int32(3)
++    own_lo, own_hi = e0_lo, e0_hi
++    send_lo, send_hi = e1_lo, e1_hi
++    if c >= Int32(2):
++        own_lo, own_hi = e1_lo, e1_hi
++        send_lo, send_hi = e0_lo, e0_hi
++    peer_lo = Uint32(cute.arch.shuffle_sync_bfly(send_lo, offset=2))
++    peer_hi = Uint32(cute.arch.shuffle_sync_bfly(send_hi, offset=2))
++    return own_lo, peer_lo, own_hi, peer_hi
++
++
++@cute.jit
++def _decode_mul1_k32_pair_k15(
++    raw_b: Uint32,
++    lane: Int32,
++    ia0: Int32,
++    ib0: Int32,
++    s2_0: Int32,
++    ia1: Int32,
++    ib1: Int32,
++    s2_1: Int32,
++):
++    a00 = Uint32(cute.arch.shuffle_sync(raw_b, ia0))
++    b00 = Uint32(cute.arch.shuffle_sync(raw_b, ib0))
++    wb0 = Uint32(((Int64(a00) << Int64(32)) | Int64(b00)) >> Int64(s2_0))
++    a01 = Uint32(cute.arch.shuffle_sync(raw_b, ia1))
++    b01 = Uint32(cute.arch.shuffle_sync(raw_b, ib1))
++    wa0 = Uint32(((Int64(a01) << Int64(32)) | Int64(b01)) >> Int64(s2_1))
++    e0_lo, e0_hi = packed_decode_trellis_mul1_e4m3_to_e4m3x8(wa0, wb0, 1.5)
++
++    a10 = Uint32(cute.arch.shuffle_sync(raw_b, ia0 + Int32(16)))
++    b10 = Uint32(cute.arch.shuffle_sync(raw_b, ib0 + Int32(16)))
++    wb1 = Uint32(((Int64(a10) << Int64(32)) | Int64(b10)) >> Int64(s2_0))
++    a11 = Uint32(cute.arch.shuffle_sync(raw_b, ia1 + Int32(16)))
++    b11 = Uint32(cute.arch.shuffle_sync(raw_b, ib1 + Int32(16)))
++    wa1 = Uint32(((Int64(a11) << Int64(32)) | Int64(b11)) >> Int64(s2_1))
++    e1_lo, e1_hi = packed_decode_trellis_mul1_e4m3_to_e4m3x8(wa1, wb1, 1.5)
++
++    c = lane & Int32(3)
++    own_lo, own_hi = e0_lo, e0_hi
++    send_lo, send_hi = e1_lo, e1_hi
++    if c >= Int32(2):
++        own_lo, own_hi = e1_lo, e1_hi
++        send_lo, send_hi = e0_lo, e0_hi
++    peer_lo = Uint32(cute.arch.shuffle_sync_bfly(send_lo, offset=2))
++    peer_hi = Uint32(cute.arch.shuffle_sync_bfly(send_hi, offset=2))
++    return own_lo, peer_lo, own_hi, peer_hi
++
++
++class Mul1InputBoundaryKernel:
++    """Per-route x[tok] * w1_suh[e] -> H128 -> K32-permuted MXFP8 packer (4 warps / CTA)."""
++
++    tile_m = 64
++
++    def __init__(self, *, hidden_size: int, top_k: int):
++        if hidden_size <= 0 or hidden_size % 128 != 0:
++            raise ValueError(f"hidden_size must be a positive multiple of 128, got {hidden_size}")
++        self.hidden_size = int(hidden_size)
++        self.h128_tiles = self.hidden_size // 128
++        self.top_k = int(top_k)
++
++    @cute.jit
++    def __call__(
++        self,
++        x_in: cute.Tensor,
++        gate_suh: cute.Tensor,
++        packed_route_indices: cute.Tensor,
++        block_expert_ids: cute.Tensor,
++        packed_route_count: cute.Tensor,
++        packed_a_u32: cute.Tensor,
++        a_scales_u32: cute.Tensor,
++        live_routes: cutlass.Int32,
++        grid_ctas: cutlass.Int32,
++        stream: cuda.CUstream,
++    ):
++        self.kernel(
++            x_in, gate_suh, packed_route_indices, block_expert_ids, packed_route_count,
++            packed_a_u32, a_scales_u32, live_routes,
++        ).launch(grid=(grid_ctas, 1, 1), block=(128, 1, 1), stream=stream)
++
++    @cute.kernel
++    def kernel(
++        self,
++        x_in: cute.Tensor,
++        gate_suh: cute.Tensor,
++        packed_route_indices: cute.Tensor,
++        block_expert_ids: cute.Tensor,
++        packed_route_count: cute.Tensor,
++        packed_a_u32: cute.Tensor,
++        a_scales_u32: cute.Tensor,
++        live_routes: cutlass.Int32,
++    ):
++        tidx, _, _ = cute.arch.thread_idx()
++        bidx, _, _ = cute.arch.block_idx()
++        gdimx, _, _ = cute.arch.grid_dim()
++        tid = Int32(tidx)
++        warp = tid >> Int32(5)
++        lane = tid & Int32(31)
++
++        smem = cutlass.utils.SmemAllocator()
++        buf = smem.allocate_tensor(cutlass.Float32, cute.make_layout(512), byte_alignment=16)
++
++        k32_local = lane >> Int32(3)
++        sub_lane = lane & Int32(7)
++        p_base = (
++            ((sub_lane >> Int32(2)) << Int32(4))
++            + ((((sub_lane & Int32(1)) << Int32(2)) | (sub_lane & Int32(2))) ^ (sub_lane & Int32(4)))
++        )
++        k32_smem_base = warp * Int32(128) + k32_local * Int32(32)
++
++        total_slots = packed_route_count[Int32(0)].to(Int32)
++        h128 = Int32(self.h128_tiles)
++        words_per_slot = Int32(self.hidden_size // 4)
++        total_warps_work = total_slots * h128
++        warp_id = Int32(bidx) * Int32(4) + warp
++        warp_stride = Int32(gdimx) * Int32(4)
++
++        while warp_id < total_warps_work:
++            slot = warp_id // h128
++            k128 = warp_id - slot * h128
++            r = packed_route_indices[slot].to(Int32)
++            if r >= Int32(0) and r < live_routes:
++                tok = r // Int32(self.top_k)
++                e = block_expert_ids[slot // Int32(self.tile_m)].to(Int32)
++                col = k128 * Int32(128) + lane * Int32(4)
++                x0 = cutlass.Float16(x_in[tok, col + Int32(0)].to(cutlass.Float32)).to(cutlass.Float32)
++                x1 = cutlass.Float16(x_in[tok, col + Int32(1)].to(cutlass.Float32)).to(cutlass.Float32)
++                x2 = cutlass.Float16(x_in[tok, col + Int32(2)].to(cutlass.Float32)).to(cutlass.Float32)
++                x3 = cutlass.Float16(x_in[tok, col + Int32(3)].to(cutlass.Float32)).to(cutlass.Float32)
++
++                v0 = cutlass.Float16(x0 * cutlass.Float32(gate_suh[e, col + Int32(0)])).to(cutlass.Float32)
++                v1 = cutlass.Float16(x1 * cutlass.Float32(gate_suh[e, col + Int32(1)])).to(cutlass.Float32)
++                v2 = cutlass.Float16(x2 * cutlass.Float32(gate_suh[e, col + Int32(2)])).to(cutlass.Float32)
++                v3 = cutlass.Float16(x3 * cutlass.Float32(gate_suh[e, col + Int32(3)])).to(cutlass.Float32)
++
++                o0, o1, o2, o3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
++
++                bmax = fmax_f32(fmax_f32(fabs_f32(o0), fabs_f32(o1)), fmax_f32(fabs_f32(o2), fabs_f32(o3)))
++                bmax = fmax_f32(bmax, cute.arch.shuffle_sync_bfly(bmax, offset=1))
++                bmax = fmax_f32(bmax, cute.arch.shuffle_sync_bfly(bmax, offset=2))
++                bmax = fmax_f32(bmax, cute.arch.shuffle_sync_bfly(bmax, offset=4))
++                _, scale_byte = pow2_ceil_ue8m0(bmax * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX))
++                inv_scale = ue8m0_to_output_scale(scale_byte)
++
++                buf[k32_smem_base + sub_lane * Int32(4) + Int32(0)] = o0 * inv_scale
++                buf[k32_smem_base + sub_lane * Int32(4) + Int32(1)] = o1 * inv_scale
++                buf[k32_smem_base + sub_lane * Int32(4) + Int32(2)] = o2 * inv_scale
++                buf[k32_smem_base + sub_lane * Int32(4) + Int32(3)] = o3 * inv_scale
++                cute.arch.sync_warp()
++
++                q0 = buf[k32_smem_base + p_base + Int32(0)]
++                q1 = buf[k32_smem_base + p_base + Int32(1)]
++                q2 = buf[k32_smem_base + p_base + Int32(8)]
++                q3 = buf[k32_smem_base + p_base + Int32(9)]
++                packed_a_u32[Int64(slot) * Int64(words_per_slot) + Int64(k128 * Int32(32) + lane)] = cvt_f32x4_to_e4m3x4(q0, q1, q2, q3)
++
++                sb = scale_byte & Uint32(0xFF)
++                sb1 = Uint32(cute.arch.shuffle_sync(sb, Int32(8)))
++                sb2 = Uint32(cute.arch.shuffle_sync(sb, Int32(16)))
++                sb3 = Uint32(cute.arch.shuffle_sync(sb, Int32(24)))
++                if lane == Int32(0):
++                    a_scales_u32[Int64(slot) * Int64(h128) + Int64(k128)] = (
++                        sb | (sb1 << Uint32(8)) | (sb2 << Uint32(16)) | (sb3 << Uint32(24))
++                    )
++            warp_id += warp_stride
++
++
++class Mul1MxFC1Kernel16W:
++    """16-warp (8N x 2K) N256 non-gated MUL1 (K2 or K1.5) -> MXFP8 FC1 + clamped_relu2 + H128."""
++
++    tile_m = 64
++    tile_n = 256
++    tile_k = 128
++    num_warps = 16
++    threads_per_cta = 512
++
++    def __init__(
++        self,
++        *,
++        top_k: int,
++        trellis_bits: int | float = 2,
++        activation: str = CLAMPED_RELU2,
++        relu2_clamp_scale: float = 16.0,
++        stages: int = 2,
++        fast_math: bool = True,
++    ):
++        bits = normalize_trellis_bits(trellis_bits, allowed=(1.5, 2))
++        if stages not in (2, 3):
++            raise ValueError(f"stages must be 2 or 3, got {stages}")
++        if activation not in (CLAMPED_RELU2, RELU2):
++            raise ValueError(f"unsupported non-gated activation {activation!r}")
++        self.top_k = int(top_k)
++        self.trellis_bits = bits
++        self.is_half_bit = is_half_bit_trellis(bits)
++        self.tile_words = trellis_tile_u32(bits)
++        self.is_clamped_relu2 = activation == CLAMPED_RELU2
++        self.relu2_clamp_scale = float(relu2_clamp_scale)
++        self.stages = int(stages)
++        self.fast_math = bool(fast_math)
++
++        self.a_offset = 0
++        self.a_payload_bytes = self.tile_m * self.tile_k  # 8,192 B
++        self.sfa_offset = self.a_offset + self.a_payload_bytes
++        self.a_scale_bytes = self.tile_m * 4  # 256 B
++        self.stage_bytes = self.sfa_offset + self.a_scale_bytes  # 8,448 B
++        self.pipeline_bytes = self.stages * self.stage_bytes  # 16,896 B (stages=2)
++        # Process two 128-col H128 halves sequentially -> only 16 KiB epilogue SMEM!
++        self.epilogue_bytes = 32 * 128 * 4  # 16,384 B
++        self.work_bytes = max(self.pipeline_bytes, self.epilogue_bytes)
++        self.meta_smem_offset = self.work_bytes
++        self.total_smem_bytes = ((self.meta_smem_offset + 32 + 255) // 256) * 256
++        self.shared_words = (self.total_smem_bytes + 3) // 4
++
++    @cute.jit
++    def __call__(
++        self,
++        packed_a_u32: cute.Tensor,
++        a_scales_u32: cute.Tensor,
++        w1_u32: cute.Tensor,
++        intermediate_u32: cute.Tensor,
++        packed_route_indices: cute.Tensor,
++        block_expert_ids: cute.Tensor,
++        packed_route_count: cute.Tensor,
++        inter_rotations: cute.Tensor,
++        live_routes: cutlass.Int32,
++        rows_capacity: cutlass.Int32,
++        input_k128_tiles: cutlass.Int32,
++        intermediate_n256_tiles: cutlass.Int32,
++        grid_ctas: cutlass.Int32,
++        stream: cuda.CUstream,
++    ):
++        self.kernel(
++            packed_a_u32, a_scales_u32, w1_u32, intermediate_u32,
++            packed_route_indices, block_expert_ids, packed_route_count, inter_rotations,
++            live_routes, rows_capacity, input_k128_tiles, intermediate_n256_tiles,
++        ).launch(
++            grid=(grid_ctas, 1, 1),
++            block=(self.threads_per_cta, 1, 1),
++            min_blocks_per_mp=1,
++            stream=stream,
++        )
++
++    @cute.jit
++    def _stage_a_slice(
++        self,
++        packed_a_u32: cute.Tensor,
++        a_scales_u32: cute.Tensor,
++        smem_base: Int32,
++        tid: Int32,
++        m_tile: Int32,
++        k128_slice: Int32,
++        input_k128_tiles: Int32,
++        compute_m: cutlass.Constexpr[int],
++    ):
++        stage = k128_slice % Int32(self.stages)
++        stage_base = smem_base + stage * Int32(self.stage_bytes)
++        a_base = stage_base + Int32(self.a_offset)
++        sfa_base = stage_base + Int32(self.sfa_offset)
++
++        words_per_slot = input_k128_tiles * Int32(32)
++        phys_base = m_tile * Int32(self.tile_m)
++        if tid < Int32(int(compute_m) * 8):
++            row = tid >> Int32(3)
++            vec = tid & Int32(7)
++            phys_vec = vec ^ ((row & Int32(3)) << Int32(1))
++            src_word = Int64(phys_base + row) * Int64(words_per_slot) + Int64(
++                k128_slice * Int32(32) + (vec << Int32(2))
++            )
++            cp_async4_shared_global(
++                a_base + (row << Int32(7)) + (phys_vec << Int32(4)),
++                get_ptr_as_int64(packed_a_u32, src_word),
++            )
++        if tid < Int32(compute_m):
++            sf_src = Int64(phys_base + tid) * Int64(input_k128_tiles) + Int64(k128_slice)
++            cp_async_u32_shared_global(
++                sfa_base + (tid << Int32(2)),
++                get_ptr_as_int64(a_scales_u32, sf_src),
++            )
++
++    @cute.jit
++    def _run_task(
++        self,
++        packed_a_u32: cute.Tensor,
++        a_scales_u32: cute.Tensor,
++        w1_u32: cute.Tensor,
++        intermediate_u32: cute.Tensor,
++        inter_rotations: cute.Tensor,
++        smem_base: Int32,
++        tid: Int32,
++        warp_idx: Int32,
++        m_tile: Int32,
++        expert_idx: Int32,
++        output_n256_tile: Int32,
++        valid_rows: Int32,
++        rows_capacity: Int32,
++        input_k128_tiles: Int32,
++        intermediate_n256_tiles: Int32,
++        compute_m: cutlass.Constexpr[int],
++    ):
++        lane = tid & Int32(31)
++        q = lane >> Int32(2)
++        c = lane & Int32(3)
++        warp_n = warp_idx & Int32(7)
++        warp_k = warp_idx >> Int32(3)
++
++        if cutlass.const_expr(self.is_half_bit):
++            tr_ia0, tr_ib0, tr_s2_0 = trellis256_half_lane_geom_bits(lane, 0, 3)
++            tr_ia1, tr_ib1, tr_s2_1 = trellis256_half_lane_geom_bits(lane, 4, 3)
++            tr_ia, tr_ib, tr_s2 = Int32(0), Int32(0), Int32(0)
++        else:
++            tr_ia, tr_ib, tr_s2, _ = trellis256_lane_geom_bits(lane, 0, 8, 2)
++            tr_ia0, tr_ib0, tr_s2_0 = Int32(0), Int32(0), Int32(0)
++            tr_ia1, tr_ib1, tr_s2_1 = Int32(0), Int32(0), Int32(0)
++
++        # Layout of warp_n across the 256-col tile:
++        # hblk=0 (cols 0..127) -> N16 tiles 0..7 -> owned by warp_n = 0..7 (n0)
++        # hblk=1 (cols 128..255) -> N16 tiles 8..15 -> owned by warp_n = 0..7 (n1 = n0 + 8)
++        tw = Int64(self.tile_words)
++        tr_n16_cnt = intermediate_n256_tiles * Int32(16)
++        tr_k16_stride = Int64(tr_n16_cnt) * tw
++        tr_eu = Int64(input_k128_tiles * Int32(8)) * tr_k16_stride
++        tr_warp_base = (
++            Int64(expert_idx) * tr_eu
++            + Int64(output_n256_tile * Int32(16) + warp_n) * tw
++            + Int64(warp_k * Int32(4)) * tr_k16_stride
++        )
++        tr_hblk1_off = Int64(8) * tw
++        tr_k128_step = Int64(8) * tr_k16_stride
++        tr_k32_step = Int64(2) * tr_k16_stride
++
++        for preload in cutlass.range_constexpr(self.stages - 1):
++            if Int32(preload) < input_k128_tiles:
++                self._stage_a_slice(
++                    packed_a_u32, a_scales_u32, smem_base, tid, m_tile,
++                    Int32(preload), input_k128_tiles, compute_m,
++                )
++            cute.arch.cp_async_commit_group()
++
++        b_slice_base = tr_warp_base
++        raw_n0_k0 = _load_trellis_k32_raw_u32(w1_u32, b_slice_base, tr_k16_stride, lane, self.tile_words)
++        raw_n1_k0 = _load_trellis_k32_raw_u32(w1_u32, b_slice_base + tr_hblk1_off, tr_k16_stride, lane, self.tile_words)
++        raw_n0_k1 = _load_trellis_k32_raw_u32(w1_u32, b_slice_base + tr_k32_step, tr_k16_stride, lane, self.tile_words)
++        raw_n1_k1 = _load_trellis_k32_raw_u32(w1_u32, b_slice_base + tr_k32_step + tr_hblk1_off, tr_k16_stride, lane, self.tile_words)
++
++        m_blocks = int(compute_m) // 16
++        acc = tuple(
++            tuple(cute.make_rmem_tensor((4,), cutlass.Float32) for _nt in range(4))
++            for _blk in range(m_blocks)
++        )
++        for blk in cutlass.range_constexpr(m_blocks):
++            for nt in cutlass.range_constexpr(4):
++                acc[blk][nt].fill(0.0)
++
++        unit_sfb = Uint32(0x7F7F7F7F)
++        warp_k_scale_shift = Uint32(warp_k * Int32(16))
++        sf_lane_off = q + ((lane & Int32(1)) << Int32(3))
++        q_swiz = (q & Int32(3)) << Int32(1)
++        c_sub = (c & Int32(1)) << Int32(3)
++
++        k128_slice = Int32(0)
++        while k128_slice < input_k128_tiles:
++            stage = k128_slice % Int32(self.stages)
++            stage_base = smem_base + stage * Int32(self.stage_bytes)
++            a_base = stage_base + Int32(self.a_offset)
++            sfa_base = stage_base + Int32(self.sfa_offset)
++
++            next_a_slice = k128_slice + Int32(self.stages - 1)
++            if next_a_slice < input_k128_tiles:
++                self._stage_a_slice(
++                    packed_a_u32, a_scales_u32, smem_base, tid, m_tile,
++                    next_a_slice, input_k128_tiles, compute_m,
++                )
++            cute.arch.cp_async_commit_group()
++            cute.arch.cp_async_wait_group(self.stages - 1)
++            cute.arch.sync_threads()
++
++            nxt_n0_k0, nxt_n1_k0, nxt_n0_k1, nxt_n1_k1 = raw_n0_k0, raw_n1_k0, raw_n0_k1, raw_n1_k1
++            next_b_base = b_slice_base + tr_k128_step
++            if k128_slice + Int32(1) < input_k128_tiles:
++                nxt_n0_k0 = _load_trellis_k32_raw_u32(w1_u32, next_b_base, tr_k16_stride, lane, self.tile_words)
++                nxt_n1_k0 = _load_trellis_k32_raw_u32(w1_u32, next_b_base + tr_hblk1_off, tr_k16_stride, lane, self.tile_words)
++                nxt_n0_k1 = _load_trellis_k32_raw_u32(w1_u32, next_b_base + tr_k32_step, tr_k16_stride, lane, self.tile_words)
++                nxt_n1_k1 = _load_trellis_k32_raw_u32(w1_u32, next_b_base + tr_k32_step + tr_hblk1_off, tr_k16_stride, lane, self.tile_words)
++
++            for kb_local in cutlass.range_constexpr(2):
++                kb = warp_k * Int32(2) + Int32(kb_local)
++                u_phys = (kb * Int32(2) + (c >> Int32(1))) ^ q_swiz
++                a_row_base = a_base + (q << Int32(7)) + (u_phys << Int32(4)) + c_sub
++                rn0 = raw_n0_k0 if cutlass.const_expr(kb_local == 0) else raw_n0_k1
++                rn1 = raw_n1_k0 if cutlass.const_expr(kb_local == 0) else raw_n1_k1
++
++                if cutlass.const_expr(self.is_half_bit):
++                    d0, d1, d2, d3 = _decode_mul1_k32_pair_k15(rn0, lane, tr_ia0, tr_ib0, tr_s2_0, tr_ia1, tr_ib1, tr_s2_1)
++                else:
++                    d0, d1, d2, d3 = _decode_mul1_k32_pair_k2(rn0, lane, tr_ia, tr_ib, tr_s2)
++
++                for blk in cutlass.range_constexpr(m_blocks):
++                    asc_v = ld_shared_u32(sfa_base + ((Int32(blk * 16) + sf_lane_off) << Int32(2))) >> warp_k_scale_shift
++                    a_lo = a_row_base + Int32(blk * 16 * 128)
++                    a0, a2 = ld_shared_v2_u32(a_lo)
++                    a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 128))
++
++                    f0 = acc[blk][0]
++                    r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(f0[0], f0[1], f0[2], f0[3], a0, a1, a2, a3, d0, d1, asc_v, unit_sfb, bid_a=kb_local, bid_b=0)
++                    f0[0], f0[1], f0[2], f0[3] = r0, r1, r2, r3
++
++                    f1 = acc[blk][1]
++                    r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(f1[0], f1[1], f1[2], f1[3], a0, a1, a2, a3, d2, d3, asc_v, unit_sfb, bid_a=kb_local, bid_b=0)
++                    f1[0], f1[1], f1[2], f1[3] = r0, r1, r2, r3
++
++                if cutlass.const_expr(self.is_half_bit):
++                    e0, e1, e2, e3 = _decode_mul1_k32_pair_k15(rn1, lane, tr_ia0, tr_ib0, tr_s2_0, tr_ia1, tr_ib1, tr_s2_1)
++                else:
++                    e0, e1, e2, e3 = _decode_mul1_k32_pair_k2(rn1, lane, tr_ia, tr_ib, tr_s2)
++
++                for blk in cutlass.range_constexpr(m_blocks):
++                    asc_v = ld_shared_u32(sfa_base + ((Int32(blk * 16) + sf_lane_off) << Int32(2))) >> warp_k_scale_shift
++                    a_lo = a_row_base + Int32(blk * 16 * 128)
++                    a0, a2 = ld_shared_v2_u32(a_lo)
++                    a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 128))
++
++                    f2 = acc[blk][2]
++                    r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(f2[0], f2[1], f2[2], f2[3], a0, a1, a2, a3, e0, e1, asc_v, unit_sfb, bid_a=kb_local, bid_b=0)
++                    f2[0], f2[1], f2[2], f2[3] = r0, r1, r2, r3
++
++                    f3 = acc[blk][3]
++                    r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(f3[0], f3[1], f3[2], f3[3], a0, a1, a2, a3, e2, e3, asc_v, unit_sfb, bid_a=kb_local, bid_b=0)
++                    f3[0], f3[1], f3[2], f3[3] = r0, r1, r2, r3
++
++            raw_n0_k0, raw_n1_k0, raw_n0_k1, raw_n1_k1 = nxt_n0_k0, nxt_n1_k0, nxt_n0_k1, nxt_n1_k1
++            if k128_slice + Int32(self.stages) < input_k128_tiles:
++                cute.arch.sync_threads()
++            k128_slice += Int32(1)
++            b_slice_base = next_b_base
++
++        cute.arch.cp_async_wait_group(0)
++        cute.arch.sync_threads()
++
++        # Epilogue: two sequential 128-col H128 blocks (hblk = 0, 1) using 16 KiB SMEM.
++        intermediate_tiles = intermediate_n256_tiles * Int32(2)
++        tr_isz = intermediate_tiles * Int32(128)
++        col_base = warp_n * Int32(16) + (c << Int32(1))
++        swiz_q = (q & Int32(3)) << Int32(3)
++        physical_row_base = Int64(m_tile) * Int64(self.tile_m)
++        words_per_row = intermediate_tiles * Int32(32)
++        sf_base = Int64(rows_capacity) * Int64(words_per_row)
++
++        k32_local = lane >> Int32(3)
++        sub_lane = lane & Int32(7)
++        p_base = (
++            ((sub_lane >> Int32(2)) << Int32(4))
++            + ((((sub_lane & Int32(1)) << Int32(2)) | (sub_lane & Int32(2))) ^ (sub_lane & Int32(4)))
++        )
++
++        num_halves = 2 if int(compute_m) > 32 else 1
++
++        for hblk in cutlass.range_constexpr(2):
++            out_n128_tile = output_n256_tile * Int32(2) + Int32(hblk)
++            col_quad = out_n128_tile * Int32(128) + lane * Int32(4)
++            svh_base = expert_idx * (Int32(2) * tr_isz) + col_quad
++            suh2_base = svh_base + tr_isz
++            sv0 = cutlass.Float32(inter_rotations[svh_base + Int32(0)])
++            sv1 = cutlass.Float32(inter_rotations[svh_base + Int32(1)])
++            sv2 = cutlass.Float32(inter_rotations[svh_base + Int32(2)])
++            sv3 = cutlass.Float32(inter_rotations[svh_base + Int32(3)])
++            su0 = cutlass.Float32(inter_rotations[suh2_base + Int32(0)])
++            su1 = cutlass.Float32(inter_rotations[suh2_base + Int32(1)])
++            su2 = cutlass.Float32(inter_rotations[suh2_base + Int32(2)])
++            su3 = cutlass.Float32(inter_rotations[suh2_base + Int32(3)])
++
++            nt_off = hblk * 2
++            for half in cutlass.range_constexpr(num_halves):
++                row_start = Int32(half * 32)
++                rem_blks = m_blocks - half * 2
++                blks_this = 2 if rem_blks >= 2 else 1
++                rows_per_warp_this = blks_this
++                if warp_k == Int32(0):
++                    for hb in cutlass.range_constexpr(blks_this):
++                        blk = half * 2 + hb
++                        row_lo = Int32(hb * 16) + q
++                        row_hi = row_lo + Int32(8)
++                        for nt in cutlass.range_constexpr(2):
++                            swiz_col = (col_base + Int32(nt * 8)) ^ swiz_q
++                            off_lo = (row_lo * Int32(128) + swiz_col) << Int32(2)
++                            off_hi = (row_hi * Int32(128) + swiz_col) << Int32(2)
++                            f = acc[blk][nt_off + nt]
++                            _st_shared_v2_f32(smem_base + off_lo, f[0], f[1])
++                            _st_shared_v2_f32(smem_base + off_hi, f[2], f[3])
++                cute.arch.sync_threads()
++                if warp_k == Int32(1):
++                    for hb in cutlass.range_constexpr(blks_this):
++                        blk = half * 2 + hb
++                        row_lo = Int32(hb * 16) + q
++                        row_hi = row_lo + Int32(8)
++                        for nt in cutlass.range_constexpr(2):
++                            swiz_col = (col_base + Int32(nt * 8)) ^ swiz_q
++                            off_lo = (row_lo * Int32(128) + swiz_col) << Int32(2)
++                            off_hi = (row_hi * Int32(128) + swiz_col) << Int32(2)
++                            f = acc[blk][nt_off + nt]
++                            g0, g1 = _ld_shared_v2_f32(smem_base + off_lo)
++                            _st_shared_v2_f32(smem_base + off_lo, g0 + f[0], g1 + f[1])
++                            g2, g3 = _ld_shared_v2_f32(smem_base + off_hi)
++                            _st_shared_v2_f32(smem_base + off_hi, g2 + f[2], g3 + f[3])
++                cute.arch.sync_threads()
++
++                for r_it in cutlass.range_constexpr(rows_per_warp_this):
++                    local_row = warp_idx + Int32(r_it * 16)
++                    abs_row = row_start + local_row
++                    if abs_row < valid_rows:
++                        row_smem_off = local_row * Int32(128 * 4)
++                        row_swiz = (local_row & Int32(3)) << Int32(3)
++                        ci = (lane * Int32(4)) ^ row_swiz
++                        p0, p1, p2, p3 = ld_shared_v4_f32(smem_base + row_smem_off + (ci << Int32(2)))
++                        h0, h1, h2, h3 = _w4a8_had128_quad(p0, p1, p2, p3, lane)
++
++                        x0, x1, x2, x3 = h0 * sv0, h1 * sv1, h2 * sv2, h3 * sv3
++                        if cutlass.const_expr(self.is_clamped_relu2):
++                            cs = cutlass.Float32(self.relu2_clamp_scale)
++                            ci_s = cutlass.Float32(1.0 / self.relu2_clamp_scale)
++                            x0 = cs * cute.math.tanh(x0 * ci_s, fastmath=self.fast_math)
++                            x1 = cs * cute.math.tanh(x1 * ci_s, fastmath=self.fast_math)
++                            x2 = cs * cute.math.tanh(x2 * ci_s, fastmath=self.fast_math)
++                            x3 = cs * cute.math.tanh(x3 * ci_s, fastmath=self.fast_math)
++                        x0 = fmax_f32(x0, cutlass.Float32(0.0))
++                        x1 = fmax_f32(x1, cutlass.Float32(0.0))
++                        x2 = fmax_f32(x2, cutlass.Float32(0.0))
++                        x3 = fmax_f32(x3, cutlass.Float32(0.0))
++                        o0, o1, o2, o3 = _w4a8_had128_quad(x0 * x0 * su0, x1 * x1 * su1, x2 * x2 * su2, x3 * x3 * su3, lane)
++
++                        bmax = fmax_f32(fmax_f32(fabs_f32(o0), fabs_f32(o1)), fmax_f32(fabs_f32(o2), fabs_f32(o3)))
++                        bmax = fmax_f32(bmax, cute.arch.shuffle_sync_bfly(bmax, offset=1))
++                        bmax = fmax_f32(bmax, cute.arch.shuffle_sync_bfly(bmax, offset=2))
++                        bmax = fmax_f32(bmax, cute.arch.shuffle_sync_bfly(bmax, offset=4))
++                        _, scale_byte = pow2_ceil_ue8m0(bmax * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX))
++                        inv_scale = ue8m0_to_output_scale(scale_byte)
++
++                        k32_row_base = smem_base + row_smem_off + (k32_local << Int32(7))
++                        st_shared_v4_f32(
++                            k32_row_base + ((sub_lane << Int32(2)) << Int32(2)),
++                            o0 * inv_scale, o1 * inv_scale, o2 * inv_scale, o3 * inv_scale,
++                        )
++                        cute.arch.sync_warp()
++
++                        q0, q1 = _ld_shared_v2_f32(k32_row_base + (p_base << Int32(2)))
++                        q2, q3 = _ld_shared_v2_f32(k32_row_base + ((p_base + Int32(8)) << Int32(2)))
++                        phys_row = physical_row_base + Int64(abs_row)
++                        intermediate_u32[phys_row * Int64(words_per_row) + Int64(out_n128_tile * Int32(32) + lane)] = (
++                            cvt_f32x4_to_e4m3x4(q0, q1, q2, q3)
++                        )
++                        sb = scale_byte & Uint32(0xFF)
++                        sb1 = Uint32(cute.arch.shuffle_sync(sb, Int32(8)))
++                        sb2 = Uint32(cute.arch.shuffle_sync(sb, Int32(16)))
++                        sb3 = Uint32(cute.arch.shuffle_sync(sb, Int32(24)))
++                        if lane == Int32(0):
++                            intermediate_u32[sf_base + Int64(out_n128_tile) * Int64(rows_capacity) + phys_row] = (
++                                sb | (sb1 << Uint32(8)) | (sb2 << Uint32(16)) | (sb3 << Uint32(24))
++                            )
++                cute.arch.sync_threads()
++
++    @cute.kernel
++    def kernel(
++        self,
++        packed_a_u32: cute.Tensor,
++        a_scales_u32: cute.Tensor,
++        w1_u32: cute.Tensor,
++        intermediate_u32: cute.Tensor,
++        packed_route_indices: cute.Tensor,
++        block_expert_ids: cute.Tensor,
++        packed_route_count: cute.Tensor,
++        inter_rotations: cute.Tensor,
++        live_routes: cutlass.Int32,
++        rows_capacity: cutlass.Int32,
++        input_k128_tiles: cutlass.Int32,
++        intermediate_n256_tiles: cutlass.Int32,
++    ):
++        tidx, _, _ = cute.arch.thread_idx()
++        bidx, _, _ = cute.arch.block_idx()
++        gdimx, _, _ = cute.arch.grid_dim()
++        tid = Int32(tidx)
++        warp_idx = cute.arch.make_warp_uniform(tid >> Int32(5))
++
++        smem = cutlass.utils.SmemAllocator()
++
++        @cute.struct
++        class Storage:
++            words: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, self.shared_words], 1024]
++
++        storage = smem.allocate(Storage)
++        smem_base = shared_ptr_to_u32(storage.words.data_ptr())
++        meta_smem = smem_base + Int32(self.meta_smem_offset)
++
++        num_m_tiles = packed_route_count[Int32(0)].to(Int32) // Int32(self.tile_m)
++        task_tail = num_m_tiles * intermediate_n256_tiles
++        task_slot = Int32(bidx)
++        while task_slot < task_tail:
++            output_tile = task_slot % intermediate_n256_tiles
++            m_tile = task_slot // intermediate_n256_tiles
++            expert_idx = block_expert_ids[m_tile].to(Int32)
++            if expert_idx >= Int32(0):
++                if tid < Int32(64):
++                    r = packed_route_indices[m_tile * Int32(64) + tid].to(Int32)
++                    is_v = Int32(1) if (r >= Int32(0) and r < live_routes) else Int32(0)
++                    wsum = _warp_sum_i32(is_v)
++                    if (tid & Int32(31)) == Int32(0):
++                        st_shared_i32(meta_smem + ((tid >> Int32(5)) << Int32(2)), wsum)
++                cute.arch.sync_threads()
++                valid_rows = ld_shared_i32_relaxed(meta_smem) + ld_shared_i32_relaxed(meta_smem + Int32(4))
++                if valid_rows > Int32(0):
++                    if valid_rows <= Int32(16):
++                        self._run_task(
++                            packed_a_u32, a_scales_u32, w1_u32, intermediate_u32, inter_rotations,
++                            smem_base, tid, warp_idx, m_tile, expert_idx, output_tile,
++                            valid_rows, rows_capacity, input_k128_tiles, intermediate_n256_tiles, 16,
++                        )
++                    elif valid_rows <= Int32(32):
++                        self._run_task(
++                            packed_a_u32, a_scales_u32, w1_u32, intermediate_u32, inter_rotations,
++                            smem_base, tid, warp_idx, m_tile, expert_idx, output_tile,
++                            valid_rows, rows_capacity, input_k128_tiles, intermediate_n256_tiles, 32,
++                        )
++                    elif valid_rows <= Int32(48):
++                        self._run_task(
++                            packed_a_u32, a_scales_u32, w1_u32, intermediate_u32, inter_rotations,
++                            smem_base, tid, warp_idx, m_tile, expert_idx, output_tile,
++                            valid_rows, rows_capacity, input_k128_tiles, intermediate_n256_tiles, 48,
++                        )
++                    else:
++                        self._run_task(
++                            packed_a_u32, a_scales_u32, w1_u32, intermediate_u32, inter_rotations,
++                            smem_base, tid, warp_idx, m_tile, expert_idx, output_tile,
++                            valid_rows, rows_capacity, input_k128_tiles, intermediate_n256_tiles, 64,
++                        )
++            task_slot += Int32(gdimx)
++
++
++class Mul1MxFC2Kernel16W:
++    """16-warp (8N x 2K) N256 MUL1 K2 -> MXFP8 FC2 with fused H128 + down_svh + FP32 scatter."""
++
++    tile_m = 64
++    tile_n = 256
++    tile_k = 128
++    num_warps = 16
++    threads_per_cta = 512
++
++    def __init__(self, *, top_k: int, trellis_bits: int = 2, stages: int = 2):
++        bits = normalize_trellis_bits(trellis_bits, allowed=(2,))
++        if stages not in (2, 3):
++            raise ValueError(f"stages must be 2 or 3, got {stages}")
++        self.top_k = int(top_k)
++        self.trellis_bits = int(bits)
++        self.tile_words = trellis_tile_u32(bits)
++        self.stages = int(stages)
++
++        self.a_offset = 0
++        self.a_payload_bytes = self.tile_m * self.tile_k  # 8,192 B
++        self.sfa_offset = self.a_offset + self.a_payload_bytes
++        self.a_scale_bytes = self.tile_m * 4  # 256 B
++        self.stage_bytes = self.sfa_offset + self.a_scale_bytes  # 8,448 B
++        self.pipeline_bytes = self.stages * self.stage_bytes  # 16,896 B
++        self.epilogue_bytes = 32 * 128 * 4  # 16,384 B
++        self.work_bytes = max(self.pipeline_bytes, self.epilogue_bytes)
++
++        self.tok_smem_offset = self.work_bytes
++        self.wt_smem_offset = self.tok_smem_offset + self.tile_m * 4
++        self.meta_smem_offset = self.wt_smem_offset + self.tile_m * 4
++        self.total_smem_bytes = ((self.meta_smem_offset + 32 + 255) // 256) * 256
++        self.shared_words = (self.total_smem_bytes + 3) // 4
++
++    @cute.jit
++    def __call__(
++        self,
++        intermediate_u32: cute.Tensor,
++        w2_u32: cute.Tensor,
++        scatter_f32: cute.Tensor,
++        packed_route_indices: cute.Tensor,
++        block_expert_ids: cute.Tensor,
++        packed_route_count: cute.Tensor,
++        topk_weights_flat: cute.Tensor,
++        down_svh: cute.Tensor,
++        live_routes: cutlass.Int32,
++        rows_capacity: cutlass.Int32,
++        intermediate_tiles: cutlass.Int32,
++        output_n256_tiles: cutlass.Int32,
++        grid_ctas: cutlass.Int32,
++        stream: cuda.CUstream,
++    ):
++        self.kernel(
++            intermediate_u32, w2_u32, scatter_f32, packed_route_indices, block_expert_ids,
++            packed_route_count, topk_weights_flat, down_svh,
++            live_routes, rows_capacity, intermediate_tiles, output_n256_tiles,
++        ).launch(
++            grid=(grid_ctas, 1, 1),
++            block=(self.threads_per_cta, 1, 1),
++            min_blocks_per_mp=1,
++            stream=stream,
++        )
++
++    @cute.jit
++    def _stage_a_slice(
++        self,
++        intermediate_u32: cute.Tensor,
++        smem_base: Int32,
++        tid: Int32,
++        m_tile: Int32,
++        k128_slice: Int32,
++        rows_capacity: Int32,
++        intermediate_tiles: Int32,
++        compute_m: cutlass.Constexpr[int],
++    ):
++        stage = k128_slice % Int32(self.stages)
++        stage_base = smem_base + stage * Int32(self.stage_bytes)
++        a_base = stage_base + Int32(self.a_offset)
++        sfa_base = stage_base + Int32(self.sfa_offset)
++
++        words_per_row = intermediate_tiles * Int32(32)
++        phys_base = m_tile * Int32(self.tile_m)
++        if tid < Int32(int(compute_m) * 8):
++            row = tid >> Int32(3)
++            vec = tid & Int32(7)
++            phys_vec = vec ^ ((row & Int32(3)) << Int32(1))
++            src_word = (
++                Int64(phys_base + row) * Int64(words_per_row)
++                + Int64(k128_slice * Int32(32) + (vec << Int32(2)))
++            )
++            cp_async4_shared_global(
++                a_base + (row << Int32(7)) + (phys_vec << Int32(4)),
++                get_ptr_as_int64(intermediate_u32, src_word),
++            )
++        if tid < Int32(compute_m):
++            sf_src = (
++                Int64(rows_capacity) * Int64(words_per_row)
++                + Int64(k128_slice) * Int64(rows_capacity)
++                + Int64(phys_base + tid)
++            )
++            cp_async_u32_shared_global(
++                sfa_base + (tid << Int32(2)),
++                get_ptr_as_int64(intermediate_u32, sf_src),
++            )
++
++    @cute.jit
++    def _run_task(
++        self,
++        intermediate_u32: cute.Tensor,
++        w2_u32: cute.Tensor,
++        scatter_f32: cute.Tensor,
++        down_svh: cute.Tensor,
++        smem_base: Int32,
++        tid: Int32,
++        warp_idx: Int32,
++        m_tile: Int32,
++        expert_idx: Int32,
++        output_n256_tile: Int32,
++        valid_rows: Int32,
++        rows_capacity: Int32,
++        intermediate_tiles: Int32,
++        output_n256_tiles: Int32,
++        compute_m: cutlass.Constexpr[int],
++    ):
++        lane = tid & Int32(31)
++        q = lane >> Int32(2)
++        c = lane & Int32(3)
++        warp_n = warp_idx & Int32(7)
++        warp_k = warp_idx >> Int32(3)
++
++        tr_ia, tr_ib, tr_s2, _ = trellis256_lane_geom_bits(lane, 0, 8, 2)
++
++        tr_n16_cnt = output_n256_tiles * Int32(16)
++        tr_k16_stride = Int64(tr_n16_cnt * Int32(16))
++        tr_eu = Int64(intermediate_tiles * Int32(8)) * tr_k16_stride
++        tr_warp_base = (
++            Int64(expert_idx) * tr_eu
++            + Int64(output_n256_tile * Int32(16) + warp_n) * Int64(16)
++            + Int64(warp_k * Int32(4)) * tr_k16_stride
++        )
++        tr_hblk1_off = Int64(8 * 16)
++        tr_k128_step = Int64(8) * tr_k16_stride
++        tr_k32_step = Int64(2) * tr_k16_stride
++
++        for preload in cutlass.range_constexpr(self.stages - 1):
++            if Int32(preload) < intermediate_tiles:
++                self._stage_a_slice(
++                    intermediate_u32, smem_base, tid, m_tile, Int32(preload),
++                    rows_capacity, intermediate_tiles, compute_m,
++                )
++            cute.arch.cp_async_commit_group()
++
++        w_slice_base = tr_warp_base
++        raw_n0_k0 = _load_trellis_k32_raw_u32(w2_u32, w_slice_base, tr_k16_stride, lane, 16)
++        raw_n1_k0 = _load_trellis_k32_raw_u32(w2_u32, w_slice_base + tr_hblk1_off, tr_k16_stride, lane, 16)
++        raw_n0_k1 = _load_trellis_k32_raw_u32(w2_u32, w_slice_base + tr_k32_step, tr_k16_stride, lane, 16)
++        raw_n1_k1 = _load_trellis_k32_raw_u32(w2_u32, w_slice_base + tr_k32_step + tr_hblk1_off, tr_k16_stride, lane, 16)
++
++        m_blocks = int(compute_m) // 16
++        facc = tuple(
++            tuple(cute.make_rmem_tensor((4,), cutlass.Float32) for _nt in range(4))
++            for _blk in range(m_blocks)
++        )
++        for blk in cutlass.range_constexpr(m_blocks):
++            for nt in cutlass.range_constexpr(4):
++                facc[blk][nt].fill(0.0)
++
++        unit_sfb = Uint32(0x7F7F7F7F)
++        warp_k_shift = Uint32(warp_k * Int32(16))
++        sf_lane_off = q + ((lane & Int32(1)) << Int32(3))
++        q_swiz = (q & Int32(3)) << Int32(1)
++        c_sub = (c & Int32(1)) << Int32(3)
++
++        k128_slice = Int32(0)
++        while k128_slice < intermediate_tiles:
++            stage = k128_slice % Int32(self.stages)
++            stage_base = smem_base + stage * Int32(self.stage_bytes)
++            a_base = stage_base + Int32(self.a_offset)
++            sfa_base = stage_base + Int32(self.sfa_offset)
++
++            next_a_slice = k128_slice + Int32(self.stages - 1)
++            if next_a_slice < intermediate_tiles:
++                self._stage_a_slice(
++                    intermediate_u32, smem_base, tid, m_tile, next_a_slice,
++                    rows_capacity, intermediate_tiles, compute_m,
++                )
++            cute.arch.cp_async_commit_group()
++            cute.arch.cp_async_wait_group(self.stages - 1)
++            cute.arch.sync_threads()
++
++            nxt_n0_k0, nxt_n1_k0, nxt_n0_k1, nxt_n1_k1 = raw_n0_k0, raw_n1_k0, raw_n0_k1, raw_n1_k1
++            next_b_base = w_slice_base + tr_k128_step
++            if k128_slice + Int32(1) < intermediate_tiles:
++                nxt_n0_k0 = _load_trellis_k32_raw_u32(w2_u32, next_b_base, tr_k16_stride, lane, 16)
++                nxt_n1_k0 = _load_trellis_k32_raw_u32(w2_u32, next_b_base + tr_hblk1_off, tr_k16_stride, lane, 16)
++                nxt_n0_k1 = _load_trellis_k32_raw_u32(w2_u32, next_b_base + tr_k32_step, tr_k16_stride, lane, 16)
++                nxt_n1_k1 = _load_trellis_k32_raw_u32(w2_u32, next_b_base + tr_k32_step + tr_hblk1_off, tr_k16_stride, lane, 16)
++
++            for kb_local in cutlass.range_constexpr(2):
++                kb = warp_k * Int32(2) + Int32(kb_local)
++                u_phys = (kb * Int32(2) + (c >> Int32(1))) ^ q_swiz
++                a_row_base = a_base + (q << Int32(7)) + (u_phys << Int32(4)) + c_sub
++                rn0 = raw_n0_k0 if cutlass.const_expr(kb_local == 0) else raw_n0_k1
++                rn1 = raw_n1_k0 if cutlass.const_expr(kb_local == 0) else raw_n1_k1
++                d0, d1, d2, d3 = _decode_mul1_k32_pair_k2(rn0, lane, tr_ia, tr_ib, tr_s2)
++
++                for blk in cutlass.range_constexpr(m_blocks):
++                    asc_v = ld_shared_u32(sfa_base + ((Int32(blk * 16) + sf_lane_off) << Int32(2))) >> warp_k_shift
++                    a_lo = a_row_base + Int32(blk * 16 * 128)
++                    a0, a2 = ld_shared_v2_u32(a_lo)
++                    a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 128))
++
++                    f0 = facc[blk][0]
++                    r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(f0[0], f0[1], f0[2], f0[3], a0, a1, a2, a3, d0, d1, asc_v, unit_sfb, bid_a=kb_local, bid_b=0)
++                    f0[0], f0[1], f0[2], f0[3] = r0, r1, r2, r3
++
++                    f1 = facc[blk][1]
++                    r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(f1[0], f1[1], f1[2], f1[3], a0, a1, a2, a3, d2, d3, asc_v, unit_sfb, bid_a=kb_local, bid_b=0)
++                    f1[0], f1[1], f1[2], f1[3] = r0, r1, r2, r3
++
++                e0, e1, e2, e3 = _decode_mul1_k32_pair_k2(rn1, lane, tr_ia, tr_ib, tr_s2)
++
++                for blk in cutlass.range_constexpr(m_blocks):
++                    asc_v = ld_shared_u32(sfa_base + ((Int32(blk * 16) + sf_lane_off) << Int32(2))) >> warp_k_shift
++                    a_lo = a_row_base + Int32(blk * 16 * 128)
++                    a0, a2 = ld_shared_v2_u32(a_lo)
++                    a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 128))
++
++                    f2 = facc[blk][2]
++                    r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(f2[0], f2[1], f2[2], f2[3], a0, a1, a2, a3, e0, e1, asc_v, unit_sfb, bid_a=kb_local, bid_b=0)
++                    f2[0], f2[1], f2[2], f2[3] = r0, r1, r2, r3
++
++                    f3 = facc[blk][3]
++                    r0, r1, r2, r3 = mxfp8_mma_m16n8k32_f32_e4m3(f3[0], f3[1], f3[2], f3[3], a0, a1, a2, a3, e2, e3, asc_v, unit_sfb, bid_a=kb_local, bid_b=0)
++                    f3[0], f3[1], f3[2], f3[3] = r0, r1, r2, r3
++
++            raw_n0_k0, raw_n1_k0, raw_n0_k1, raw_n1_k1 = nxt_n0_k0, nxt_n1_k0, nxt_n0_k1, nxt_n1_k1
++            if k128_slice + Int32(self.stages) < intermediate_tiles:
++                cute.arch.sync_threads()
++            k128_slice += Int32(1)
++            w_slice_base = next_b_base
++
++        cute.arch.cp_async_wait_group(0)
++        cute.arch.sync_threads()
++
++        scatter_n = Int32(scatter_f32.shape[1])
++        tok_smem = smem_base + Int32(self.tok_smem_offset)
++        wt_smem = smem_base + Int32(self.wt_smem_offset)
++        col_base = warp_n * Int32(16) + (c << Int32(1))
++        swiz_q = (q & Int32(3)) << Int32(3)
++
++        num_halves = 2 if int(compute_m) > 32 else 1
++
++        for hblk in cutlass.range_constexpr(2):
++            out_n128_tile = output_n256_tile * Int32(2) + Int32(hblk)
++            col_quad = out_n128_tile * Int32(128) + lane * Int32(4)
++            ds0 = cutlass.Float32(down_svh[expert_idx, col_quad + Int32(0)])
++            ds1 = cutlass.Float32(down_svh[expert_idx, col_quad + Int32(1)])
++            ds2 = cutlass.Float32(down_svh[expert_idx, col_quad + Int32(2)])
++            ds3 = cutlass.Float32(down_svh[expert_idx, col_quad + Int32(3)])
++            nt_off = hblk * 2
++
++            for half in cutlass.range_constexpr(num_halves):
++                row_start = Int32(half * 32)
++                rem_blks = m_blocks - half * 2
++                blks_this = 2 if rem_blks >= 2 else 1
++                rows_per_warp_this = blks_this
++                if warp_k == Int32(0):
++                    for hb in cutlass.range_constexpr(blks_this):
++                        blk = half * 2 + hb
++                        row_lo = Int32(hb * 16) + q
++                        row_hi = row_lo + Int32(8)
++                        for nt in cutlass.range_constexpr(2):
++                            swiz_col = (col_base + Int32(nt * 8)) ^ swiz_q
++                            off_lo = (row_lo * Int32(128) + swiz_col) << Int32(2)
++                            off_hi = (row_hi * Int32(128) + swiz_col) << Int32(2)
++                            f = facc[blk][nt_off + nt]
++                            _st_shared_v2_f32(smem_base + off_lo, f[0], f[1])
++                            _st_shared_v2_f32(smem_base + off_hi, f[2], f[3])
++                cute.arch.sync_threads()
++                if warp_k == Int32(1):
++                    for hb in cutlass.range_constexpr(blks_this):
++                        blk = half * 2 + hb
++                        row_lo = Int32(hb * 16) + q
++                        row_hi = row_lo + Int32(8)
++                        for nt in cutlass.range_constexpr(2):
++                            swiz_col = (col_base + Int32(nt * 8)) ^ swiz_q
++                            off_lo = (row_lo * Int32(128) + swiz_col) << Int32(2)
++                            off_hi = (row_hi * Int32(128) + swiz_col) << Int32(2)
++                            f = facc[blk][nt_off + nt]
++                            g0, g1 = _ld_shared_v2_f32(smem_base + off_lo)
++                            _st_shared_v2_f32(smem_base + off_lo, g0 + f[0], g1 + f[1])
++                            g2, g3 = _ld_shared_v2_f32(smem_base + off_hi)
++                            _st_shared_v2_f32(smem_base + off_hi, g2 + f[2], g3 + f[3])
++                cute.arch.sync_threads()
++
++                for r_it in cutlass.range_constexpr(rows_per_warp_this):
++                    local_row = warp_idx + Int32(r_it * 16)
++                    abs_row = row_start + local_row
++                    if abs_row < valid_rows:
++                        row_smem_off = local_row * Int32(128 * 4)
++                        row_swiz = (local_row & Int32(3)) << Int32(3)
++                        ci = (lane * Int32(4)) ^ row_swiz
++                        p0, p1, p2, p3 = ld_shared_v4_f32(smem_base + row_smem_off + (ci << Int32(2)))
++                        h0, h1, h2, h3 = _w4a8_had128_quad(p0, p1, p2, p3, lane)
++
++                        tok = ld_shared_i32_relaxed(tok_smem + (abs_row << Int32(2)))
++                        wt = ld_shared_f32(wt_smem + (abs_row << Int32(2)))
++                        dst_base = Int64(tok) * Int64(scatter_n) + Int64(col_quad)
++                        _red_add_global_v2_f32(
++                            get_ptr_as_int64(scatter_f32, dst_base),
++                            h0 * ds0 * wt, h1 * ds1 * wt,
++                        )
++                        _red_add_global_v2_f32(
++                            get_ptr_as_int64(scatter_f32, dst_base + Int64(2)),
++                            h2 * ds2 * wt, h3 * ds3 * wt,
++                        )
++                cute.arch.sync_threads()
++
++    @cute.kernel
++    def kernel(
++        self,
++        intermediate_u32: cute.Tensor,
++        w2_u32: cute.Tensor,
++        scatter_f32: cute.Tensor,
++        packed_route_indices: cute.Tensor,
++        block_expert_ids: cute.Tensor,
++        packed_route_count: cute.Tensor,
++        topk_weights_flat: cute.Tensor,
++        down_svh: cute.Tensor,
++        live_routes: cutlass.Int32,
++        rows_capacity: cutlass.Int32,
++        intermediate_tiles: cutlass.Int32,
++        output_n256_tiles: cutlass.Int32,
++    ):
++        tidx, _, _ = cute.arch.thread_idx()
++        bidx, _, _ = cute.arch.block_idx()
++        gdimx, _, _ = cute.arch.grid_dim()
++        tid = Int32(tidx)
++        warp_idx = cute.arch.make_warp_uniform(tid >> Int32(5))
++
++        smem = cutlass.utils.SmemAllocator()
++
++        @cute.struct
++        class Storage:
++            words: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, self.shared_words], 1024]
++
++        storage = smem.allocate(Storage)
++        smem_base = shared_ptr_to_u32(storage.words.data_ptr())
++        tok_smem = smem_base + Int32(self.tok_smem_offset)
++        wt_smem = smem_base + Int32(self.wt_smem_offset)
++        meta_smem = smem_base + Int32(self.meta_smem_offset)
++
++        num_m_tiles = packed_route_count[Int32(0)].to(Int32) // Int32(self.tile_m)
++        task_tail = num_m_tiles * output_n256_tiles
++        task_slot = Int32(bidx)
++        while task_slot < task_tail:
++            output_tile = task_slot % output_n256_tiles
++            m_tile = task_slot // output_n256_tiles
++            expert_idx = block_expert_ids[m_tile].to(Int32)
++            if expert_idx >= Int32(0):
++                if tid < Int32(64):
++                    r = packed_route_indices[m_tile * Int32(64) + tid].to(Int32)
++                    is_v = Int32(0)
++                    tok = Int32(0)
++                    wt = cutlass.Float32(0.0)
++                    if r >= Int32(0) and r < live_routes:
++                        is_v = Int32(1)
++                        tok = r // Int32(self.top_k)
++                        wt = topk_weights_flat[r].to(cutlass.Float32)
++                    st_shared_i32(tok_smem + (tid << Int32(2)), tok)
++                    st_shared_f32(wt_smem + (tid << Int32(2)), wt)
++                    wsum = _warp_sum_i32(is_v)
++                    if (tid & Int32(31)) == Int32(0):
++                        st_shared_i32(meta_smem + ((tid >> Int32(5)) << Int32(2)), wsum)
++                cute.arch.sync_threads()
++                valid_rows = ld_shared_i32_relaxed(meta_smem) + ld_shared_i32_relaxed(meta_smem + Int32(4))
++                if valid_rows > Int32(0):
++                    if valid_rows <= Int32(16):
++                        self._run_task(
++                            intermediate_u32, w2_u32, scatter_f32, down_svh, smem_base, tid,
++                            warp_idx, m_tile, expert_idx, output_tile, valid_rows,
++                            rows_capacity, intermediate_tiles, output_n256_tiles, 16,
++                        )
++                    elif valid_rows <= Int32(32):
++                        self._run_task(
++                            intermediate_u32, w2_u32, scatter_f32, down_svh, smem_base, tid,
++                            warp_idx, m_tile, expert_idx, output_tile, valid_rows,
++                            rows_capacity, intermediate_tiles, output_n256_tiles, 32,
++                        )
++                    elif valid_rows <= Int32(48):
++                        self._run_task(
++                            intermediate_u32, w2_u32, scatter_f32, down_svh, smem_base, tid,
++                            warp_idx, m_tile, expert_idx, output_tile, valid_rows,
++                            rows_capacity, intermediate_tiles, output_n256_tiles, 48,
++                        )
++                    else:
++                        self._run_task(
++                            intermediate_u32, w2_u32, scatter_f32, down_svh, smem_base, tid,
++                            warp_idx, m_tile, expert_idx, output_tile, valid_rows,
++                            rows_capacity, intermediate_tiles, output_n256_tiles, 64,
++                        )
++            task_slot += Int32(gdimx)
++
++
++class Mul1F32ToBf16CastKernel:
++    """Cast FP32 scatter buffer [M, H] to BF16 output [M, H] (pair-packed u32 stores)."""
++
++    @cute.jit
++    def __call__(
++        self,
++        src_f32: cute.Tensor,
++        dst_u32: cute.Tensor,
++        num_pairs: cutlass.Int32,
++        stream: cuda.CUstream,
++    ):
++        grid_x = (num_pairs + Int32(255)) // Int32(256)
++        self.kernel(src_f32, dst_u32, num_pairs).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
++
++    @cute.kernel
++    def kernel(self, src_f32: cute.Tensor, dst_u32: cute.Tensor, num_pairs: cutlass.Int32):
++        tidx, _, _ = cute.arch.thread_idx()
++        bidx, _, _ = cute.arch.block_idx()
++        idx = Int32(bidx) * Int32(256) + Int32(tidx)
++        if idx < num_pairs:
++            cols = Int32(src_f32.shape[1])
++            elem = idx << Int32(1)
++            row = elem // cols
++            col = elem - row * cols
++            dst_u32[idx] = pack_f32x2_to_bfloat2(src_f32[row, col], src_f32[row, col + Int32(1)])
++
++
++@dataclass(frozen=True)
++class Exl3Mul1Mxfp8Launches:
++    capacity_tokens: int
++    hidden_size: int
++    intermediate_size: int
++    num_experts: int
++    top_k: int
++    fc1_bits: int | float
++    fc2_bits: int
++    activation: str
++    relu2_clamp_scale: float
++    sms: int
++    c_in: object
++    c_fc1: object
++    c_fc2: object
++    c_cast: object
++    rp_launches_64: object
++
++    def carriers(self) -> tuple:
++        items = [self.c_in, self.c_fc1, self.c_fc2, self.c_cast]
++        if hasattr(self.rp_launches_64, "carriers"):
++            items.extend(self.rp_launches_64.carriers())
++        return tuple(items)
++
++
++@dataclass(frozen=True)
++class Exl3Mul1Mxfp8Buffers:
++    packed_a_u32: torch.Tensor
++    a_scales_u32: torch.Tensor
++    intermediate_u32: torch.Tensor
++    scatter_f32: torch.Tensor
++    packed_route_indices: torch.Tensor
++    block_expert_ids: torch.Tensor
++    packed_route_count: torch.Tensor
++    expert_offsets: torch.Tensor
++    expert_counts: torch.Tensor
++    w1_u32: torch.Tensor
++    w2_u32: torch.Tensor
++    gate_suh: torch.Tensor
++    inter_rot: torch.Tensor
++    down_svh: torch.Tensor
++    max_slots: int
++
++
++def run_exl3_mul1_mxfp8_moe(
++    *,
++    a: torch.Tensor,
++    topk_weights: torch.Tensor,
++    topk_ids: torch.Tensor,
++    output: torch.Tensor,
++    launches: Exl3Mul1Mxfp8Launches,
++    buffers: Exl3Mul1Mxfp8Buffers,
++    route_expert_map: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Execute one bound non-gated MUL1 MXFP8 MoE prefill invocation with zero allocations."""
++    from b12x.moe._shared.kernels.w4a16.route_pack import pack_topk_routes_by_expert
++
++    m = int(a.shape[0])
++    H = launches.hidden_size
++    I = launches.intermediate_size
++    E = launches.num_experts
++    K = launches.top_k
++    sms = launches.sms
++    live_routes = m * K
++    stream = current_cuda_stream()
++
++    pack_topk_routes_by_expert(
++        topk_ids,
++        64,
++        E,
++        expert_map=route_expert_map,
++        packed_route_indices=buffers.packed_route_indices,
++        block_expert_ids=buffers.block_expert_ids,
++        packed_route_count=buffers.packed_route_count,
++        expert_offsets=buffers.expert_offsets,
++        expert_counts=buffers.expert_counts,
++        launches=launches.rp_launches_64,
++    )
++    scatter = buffers.scatter_f32[:m]
++    scatter.zero_()
++    launches.c_in(
++        a,
++        buffers.gate_suh,
++        buffers.packed_route_indices,
++        buffers.block_expert_ids,
++        buffers.packed_route_count,
++        buffers.packed_a_u32,
++        buffers.a_scales_u32,
++        live_routes,
++        sms * 4,
++        stream,
++    )
++    launches.c_fc1(
++        buffers.packed_a_u32,
++        buffers.a_scales_u32,
++        buffers.w1_u32,
++        buffers.intermediate_u32,
++        buffers.packed_route_indices,
++        buffers.block_expert_ids,
++        buffers.packed_route_count,
++        buffers.inter_rot,
++        live_routes,
++        buffers.max_slots,
++        H // 128,
++        I // 256,
++        sms * 2,
++        stream,
++    )
++    launches.c_fc2(
++        buffers.intermediate_u32,
++        buffers.w2_u32,
++        scatter,
++        buffers.packed_route_indices,
++        buffers.block_expert_ids,
++        buffers.packed_route_count,
++        topk_weights.reshape(-1),
++        buffers.down_svh,
++        live_routes,
++        buffers.max_slots,
++        I // 128,
++        H // 256,
++        sms * 2,
++        stream,
++    )
++    if output.dtype == torch.bfloat16:
++        launches.c_cast(scatter, output[:m].view(torch.uint32).reshape(-1), m * H // 2, stream)
++    elif output.dtype == torch.float32:
++        output[:m].copy_(scatter)
++    else:
++        raise TypeError(f"EXL3 MUL1 MXFP8 output must be bf16 or f32, got {output.dtype}")
++    return output
++
++
++def exl3_mul1_mxfp8_eligible(
++    *,
++    trellis_codebook: str | None,
++    trellis_bits: int | float,
++    fc2_trellis_bits: int | float | None,
++    intermediate_hadamard: bool,
++    activation: str,
++    dtype: torch.dtype,
++    hidden_size: int,
++    intermediate_size: int,
++    weight_E: int,
++    route_E: int,
++    apply_router_weight_on_input: bool,
++    collect_activation_amax: bool,
++    raw_routes: bool,
++    max_tokens: int,
++    device: torch.device | None = None,
++) -> bool:
++    if int(max_tokens) < exl3_mul1_mxfp8_prefill_min_m():
++        return False
++    if device is not None:
++        if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] != 12:
++            return False
++    fc2_b = trellis_bits if fc2_trellis_bits is None else fc2_trellis_bits
++    return (
++        trellis_codebook == MUL1
++        and trellis_bits in (1.5, 2)
++        and fc2_b == 2
++        and not bool(intermediate_hadamard)
++        and activation in (CLAMPED_RELU2, RELU2)
++        and dtype == torch.bfloat16
++        and int(hidden_size) > 0
++        and int(hidden_size) % 256 == 0
++        and int(intermediate_size) > 0
++        and int(intermediate_size) % 256 == 0
++        and int(route_E) == int(weight_E)
++        and not apply_router_weight_on_input
++        and not collect_activation_amax
++        and not raw_routes
++    )
++
++
++def exl3_mul1_mxfp8_scratch_geometry(
++    *,
++    capacity_tokens: int,
++    top_k: int,
++    hidden_size: int,
++    intermediate_size: int,
++    num_experts: int,
++) -> tuple[int, int, int, int, int]:
++    from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
++
++    cap_m = max(int(capacity_tokens), 1)
++    top_k = max(int(top_k), 1)
++    H = int(hidden_size)
++    I = int(intermediate_size)
++    E = int(num_experts)
++    _, max_slots, max_blks = route_pack_capacity(
++        cap_m * top_k, 64, E, topk=top_k, bucket_tokens=False
++    )
++    max_slots = max(int(max_slots), 64)
++    max_blks = max(int(max_blks), 1)
++    packed_a_words = max_slots * (H // 4)
++    a_scales_words = max_slots * (H // 128)
++    inter_u32_words = max_slots * (I // 4) + (I // 128) * max_slots
++    return max_slots, max_blks, packed_a_words, a_scales_words, inter_u32_words
++
++
++_MUL1_MXFP8_CACHE: dict[tuple, Exl3Mul1Mxfp8Launches] = {}
++
++
++def _fake(dtype, shape):
++    stride_order = tuple(range(len(shape) - 1, -1, -1))
++    return cute.runtime.make_fake_compact_tensor(
++        dtype, shape, stride_order=stride_order, assumed_align=16
++    )
++
++
++def compile_exl3_mul1_mxfp8_launches(
++    *,
++    capacity_tokens: int,
++    hidden_size: int,
++    intermediate_size: int,
++    num_experts: int,
++    top_k: int,
++    fc1_bits: int | float,
++    fc2_bits: int = 2,
++    activation: str = CLAMPED_RELU2,
++    relu2_clamp_scale: float = 16.0,
++    device: torch.device,
++) -> Exl3Mul1Mxfp8Launches:
++    from b12x.moe._shared.kernels.w4a16.route_pack import compile_w4a16_route_pack_launches
++
++    ordinal = device.index if device.index is not None else torch.cuda.current_device()
++    sms = int(get_num_sm(device))
++    key = (
++        int(ordinal),
++        int(capacity_tokens),
++        int(hidden_size),
++        int(intermediate_size),
++        int(num_experts),
++        int(top_k),
++        float(fc1_bits),
++        int(fc2_bits),
++        str(activation),
++        float(relu2_clamp_scale),
++        sms,
++    )
++    cached = _MUL1_MXFP8_CACHE.get(key)
++    if cached is not None:
++        return cached
++
++    H = int(hidden_size)
++    I = int(intermediate_size)
++    E = int(num_experts)
++    K = int(top_k)
++    cap_m = int(capacity_tokens)
++    max_slots, _max_blks, _pa_w, _as_w, _inter_w = exl3_mul1_mxfp8_scratch_geometry(
++        capacity_tokens=cap_m, top_k=K, hidden_size=H, intermediate_size=I, num_experts=E,
++    )
++    bits_tag = f"{fc1_bits:g}"
++    with torch.cuda.device(ordinal):
++        stream = current_cuda_stream()
++        sym_m = cute.sym_int()
++        sym_e = cute.sym_int()
++        sym_r = cute.sym_int()
++        sym_b = cute.sym_int()
++        sym_pa = cute.sym_int()
++        sym_as = cute.sym_int()
++        sym_w1 = cute.sym_int()
++        sym_w2 = cute.sym_int()
++        sym_int = cute.sym_int()
++        sym_rot = cute.sym_int()
++        sym_rw = cute.sym_int()
++        sym_out = cute.sym_int()
++
++        k_in = Mul1InputBoundaryKernel(hidden_size=H, top_k=K)
++        c_in = b12x_compile(
++            k_in,
++            _fake(cutlass.BFloat16, (sym_m, H)),
++            _fake(cutlass.Float16, (sym_e, H)),
++            _fake(cutlass.Int32, (sym_r,)),
++            _fake(cutlass.Int32, (sym_b,)),
++            _fake(cutlass.Int32, (1,)),
++            _fake(cutlass.Uint32, (sym_pa,)),
++            _fake(cutlass.Uint32, (sym_as,)),
++            1, sms * 4, stream,
++            compile_spec=KernelCompileSpec.from_fields("exl3_mul1_mx.in_v2", 1, ("H", H), ("topk", K)),
++        )
++
++        k_fc1 = Mul1MxFC1Kernel16W(
++            top_k=K, trellis_bits=fc1_bits, activation=activation, relu2_clamp_scale=relu2_clamp_scale, stages=2,
++        )
++        c_fc1 = b12x_compile(
++            k_fc1,
++            _fake(cutlass.Uint32, (sym_pa,)),
++            _fake(cutlass.Uint32, (sym_as,)),
++            _fake(cutlass.Uint32, (sym_w1,)),
++            _fake(cutlass.Uint32, (sym_int,)),
++            _fake(cutlass.Int32, (sym_r,)),
++            _fake(cutlass.Int32, (sym_b,)),
++            _fake(cutlass.Int32, (1,)),
++            _fake(cutlass.Float16, (sym_rot,)),
++            1, max_slots, H // 128, I // 256, sms, stream,
++            compile_spec=KernelCompileSpec.from_fields(
++                "exl3_mul1_mx.fc1_n256_v3", 1,
++                ("H", H), ("I", I), ("topk", K), ("bits", bits_tag), ("act", activation), ("clamp", relu2_clamp_scale),
++            ),
++        )
++
++        k_fc2 = Mul1MxFC2Kernel16W(top_k=K, trellis_bits=fc2_bits, stages=2)
++        c_fc2 = b12x_compile(
++            k_fc2,
++            _fake(cutlass.Uint32, (sym_int,)),
++            _fake(cutlass.Uint32, (sym_w2,)),
++            _fake(cutlass.Float32, (sym_m, H)),
++            _fake(cutlass.Int32, (sym_r,)),
++            _fake(cutlass.Int32, (sym_b,)),
++            _fake(cutlass.Int32, (1,)),
++            _fake(cutlass.Float32, (sym_rw,)),
++            _fake(cutlass.Float16, (sym_e, H)),
++            1, max_slots, I // 128, H // 256, sms, stream,
++            compile_spec=KernelCompileSpec.from_fields(
++                "exl3_mul1_mx.fc2_n256_v3", 1, ("H", H), ("I", I), ("topk", K), ("bits", fc2_bits)
++            ),
++        )
++
++        k_cast = Mul1F32ToBf16CastKernel()
++        c_cast = b12x_compile(
++            k_cast,
++            _fake(cutlass.Float32, (sym_m, H)),
++            _fake(cutlass.Uint32, (sym_out,)),
++            cap_m * H // 2, stream,
++            compile_spec=KernelCompileSpec.from_fields("exl3_mul1_mx.cast_v2", 1, ("H", H)),
++        )
++
++        rp_64 = compile_w4a16_route_pack_launches(
++            tokens=cap_m, topk=K, block_size=64, num_experts=E, ordinal=ordinal, bucket_tokens=False,
++        )
++
++    result = Exl3Mul1Mxfp8Launches(
++        capacity_tokens=cap_m, hidden_size=H, intermediate_size=I, num_experts=E, top_k=K,
++        fc1_bits=fc1_bits, fc2_bits=fc2_bits, activation=activation, relu2_clamp_scale=relu2_clamp_scale,
++        sms=sms, c_in=c_in, c_fc1=c_fc1, c_fc2=c_fc2, c_cast=c_cast, rp_launches_64=rp_64,
++    )
++    _MUL1_MXFP8_CACHE[key] = result
++    return result
++
++
++__all__ = [
++    "Exl3Mul1Mxfp8Buffers",
++    "Exl3Mul1Mxfp8Launches",
++    "Mul1F32ToBf16CastKernel",
++    "Mul1InputBoundaryKernel",
++    "Mul1MxFC1Kernel16W",
++    "Mul1MxFC2Kernel16W",
++    "compile_exl3_mul1_mxfp8_launches",
++    "exl3_mul1_mxfp8_eligible",
++    "exl3_mul1_mxfp8_prefill_min_m",
++    "exl3_mul1_mxfp8_scratch_geometry",
++    "run_exl3_mul1_mxfp8_moe",
++]
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/host.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/host.py
+index a7da2702..53b9b5a2 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/host.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/host.py
+@@ -130,8 +130,6 @@ class W4A16BufferPlan:
+ 
+ def validate_activation(activation: str) -> bool:
+     activation = normalize_moe_activation(activation)
+-    if activation == "clamped_relu2":
+-        raise ValueError("W4A16 does not support activation='clamped_relu2'")
+     return is_gated_moe_activation(activation)
+ 
+ 
+@@ -507,7 +505,11 @@ def make_w4a16_packed_buffers(
+     )
+     rotation_a_up = (
+         rotation_a_gate
+-        if full_rotation and bool(getattr(prepared, "intermediate_hadamard", False))
++        if full_rotation
++        and (
++            not bool(getattr(prepared, "is_gated", True))
++            or bool(getattr(prepared, "intermediate_hadamard", False))
++        )
+         else torch.empty(
+             (plan.routed_rows, int(prepared.hidden_size)),
+             dtype=torch.float16,
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/execution.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/execution.py
+index 759abf2d..f9d05aee 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/execution.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/execution.py
+@@ -605,6 +605,7 @@ def run_w4a16_moe(
+     swiglu_clamp_after_silu: bool = False,
+     swiglu_alpha: float | None = None,
+     swiglu_beta: float | None = None,
++    relu2_clamp_scale: float | None = None,
+     fused_launch: W4A16FusedMoeCompileResult
+     | W4A16SmallMDirectCompileResult
+     | None = None,
+@@ -674,6 +675,7 @@ def run_w4a16_moe(
+     if weight_layout == "trellis_t256" and prepared_trellis is None:
+         raise ValueError("prepared trellis_t256 weights require a trellis annex")
+     raw_trellis_bits = getattr(prepared, "trellis_bits", 3)
++    raw_fc2_trellis_bits = getattr(prepared, "fc2_trellis_bits", raw_trellis_bits)
+     intermediate_hadamard = bool(getattr(prepared, "intermediate_hadamard", False))
+     trellis_codebook = str(
+         getattr(prepared, "trellis_codebook", None) or LUT_E4M3
+@@ -689,15 +691,19 @@ def run_w4a16_moe(
+     if (fc1_trellis_pair_kind is None) != (fc2_trellis_pair_kind is None):
+         raise ValueError("prepared trellis pair weights have incomplete pair metadata")
+     trellis_bits: int | float = 3
++    fc2_trellis_bits: int | float = 3
+     if weight_layout == "trellis_t256":
+         try:
+             trellis_bits = normalize_trellis_bits(
+                 raw_trellis_bits, allowed=_TRELLIS256_BITS
+             )
++            fc2_trellis_bits = normalize_trellis_bits(
++                raw_fc2_trellis_bits, allowed=_TRELLIS256_BITS
++            )
+         except ValueError as exc:
+             raise ValueError(
+                 f"prepared trellis_t256 bitrate must be in {_TRELLIS256_BITS}, "
+-                f"got {raw_trellis_bits!r}"
++                f"got {raw_trellis_bits!r}/{raw_fc2_trellis_bits!r}"
+             ) from exc
+         if trellis_codebook not in _TRELLIS256_CODEBOOKS:
+             raise NotImplementedError(
+@@ -780,13 +786,18 @@ def run_w4a16_moe(
+     else:
+         w13_layout = "packed"
+     dual_a_required = bool(
+-        intermediate_rotation_scales is not None
++        is_gated
++        and intermediate_rotation_scales is not None
+         and weight_layout == "trellis_t256"
+         and w13_layout == "trellis_t256_proj"
+     )
+-    if full_rotation and not dual_a_required:
++    if full_rotation and (
++        intermediate_rotation_scales is None
++        or weight_layout != "trellis_t256"
++        or (is_gated and w13_layout != "trellis_t256_proj")
++    ):
+         raise ValueError(
+-            "full_rotation requires projection-major trellis intermediate rotation"
++            "full_rotation requires trellis intermediate rotation"
+         )
+     if dual_a_required and a_input_up is None and not full_rotation:
+         raise ValueError(
+@@ -850,7 +861,10 @@ def run_w4a16_moe(
+         intermediate_size_full = int(prepared.intermediate_size)
+         # H-side tables may hold a single broadcast row; the kernels index them
+         # with a zero expert stride.
+-        rotation_width = (6 if intermediate_hadamard else 3) * intermediate_size_full
++        rotation_width = (
++            6 if intermediate_hadamard else (3 if is_gated else 2)
++        ) * intermediate_size_full
++        suh_up_check = suh_gate_table if (not is_gated and suh_up_table is None) else suh_up_table
+         for name, table, shapes in (
+             (
+                 "suh_gate_table",
+@@ -859,7 +873,7 @@ def run_w4a16_moe(
+             ),
+             (
+                 "suh_up_table",
+-                suh_up_table,
++                suh_up_check,
+                 ((num_local_experts, hidden_size), (1, hidden_size)),
+             ),
+             (
+@@ -887,9 +901,10 @@ def run_w4a16_moe(
+                     f"contiguous={table.is_contiguous()}"
+                 )
+         required_a = m * topk * hidden_size
++        rot_up_check = rotation_a_gate if (not is_gated and rotation_a_up is None) else rotation_a_up
+         for name, scratch in (
+             ("rotation_a_gate", rotation_a_gate),
+-            ("rotation_a_up", rotation_a_up),
++            ("rotation_a_up", rot_up_check),
+         ):
+             if scratch is None and external_input_boundary:
+                 continue
+@@ -906,10 +921,11 @@ def run_w4a16_moe(
+                     f"{required_a} elements"
+                 )
+         if not external_input_boundary:
+-            assert rotation_a_gate is not None and rotation_a_up is not None
++            assert rotation_a_gate is not None and rot_up_check is not None
+             if (
+-                not intermediate_hadamard
+-                and rotation_a_gate.data_ptr() == rotation_a_up.data_ptr()
++                is_gated
++                and not intermediate_hadamard
++                and rotation_a_gate.data_ptr() == rot_up_check.data_ptr()
+             ):
+                 raise ValueError("full_rotation gate/up A scratches must not alias")
+     elif any(
+@@ -1357,10 +1373,12 @@ def run_w4a16_moe(
+             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+             swiglu_alpha=swiglu_alpha,
+             swiglu_beta=swiglu_beta,
++            relu2_clamp_scale=relu2_clamp_scale,
+             weight_layout=weight_layout,
+             scale_format=scale_format,
+             w13_layout=w13_layout,
+             trellis_bits=trellis_bits,
++            fc2_trellis_bits=fc2_trellis_bits,
+             trellis_codebook=trellis_codebook,
+             trellis_weight_scale_row_rotation=trellis_weight_scale_row_rotation,
+             fc1_trellis_pair_kind=fc1_trellis_pair_kind,
+@@ -1411,6 +1429,8 @@ def run_w4a16_moe(
+             scale_format,
+             w13_layout,
+             trellis_bits,
++            fc2_trellis_bits,
++            relu2_clamp_scale,
+             trellis_codebook,
+             _normalize_row_rotation(trellis_weight_scale_row_rotation),
+             fc1_trellis_pair_kind,
+@@ -1452,6 +1472,12 @@ def run_w4a16_moe(
+                 else "packed",
+             ),
+             normalize_trellis_bits(getattr(fused_launch, "trellis_bits", 3)),
++            normalize_trellis_bits(
++                getattr(fused_launch, "trellis_bits", 3)
++                if getattr(fused_launch, "fc2_trellis_bits", None) is None
++                else getattr(fused_launch, "fc2_trellis_bits")
++            ),
++            getattr(fused_launch, "relu2_clamp_scale", None),
+             str(
+                 getattr(
+                     fused_launch,
+@@ -1569,7 +1595,7 @@ def run_w4a16_moe(
+             num_experts=int(prepared.num_experts),
+             size_k=intermediate_size,
+             size_n=hidden_size,
+-            trellis_bits=trellis_bits,
++            trellis_bits=fc2_trellis_bits,
+             pair_kind=fc2_trellis_pair_kind,
+         )
+         w13_arg = _validate_trellis256_payload_u32(
+@@ -1723,19 +1749,18 @@ def run_w4a16_moe(
+             "(no calibration / tc-decode; direct routing requires full_rotation)"
+         )
+     if _intermediate_rotation:
++        inter_mult = 6 if intermediate_hadamard else (3 if is_gated else 2)
+         need = (
+-            int(prepared.num_experts)
+-            * (6 if intermediate_hadamard else 3)
+-            * intermediate_size
++            int(prepared.num_experts) * inter_mult * intermediate_size
+             if full_rotation
+-            else int(m) * topk * 3 * intermediate_size
++            else int(m) * topk * inter_mult * intermediate_size
+         )
+         rot_arg = intermediate_rotation_scales.reshape(-1)
+         if int(rot_arg.numel()) < need or rot_arg.dtype != torch.float16:
+             raise ValueError(
+                 "intermediate_rotation_scales must be fp16 with >= "
+                 f"{need} elements ({'experts' if full_rotation else 'routes'}"
+-                f"*{6 if intermediate_hadamard and full_rotation else 3}*intermediate); got "
++                f"*{inter_mult}*intermediate); got "
+                 f"numel={int(rot_arg.numel())} dtype={rot_arg.dtype}"
+             )
+         rot_arg = rot_arg[:need]
+@@ -1877,6 +1902,8 @@ def run_w4a16_moe(
+             intermediate_rotation=_intermediate_rotation,
+             a_input_up=launch_a_up,
+             trellis_bits=trellis_bits,
++            fc2_trellis_bits=fc2_trellis_bits,
++            relu2_clamp_scale=relu2_clamp_scale,
+             trellis_codebook=trellis_codebook,
+             trellis_weight_scale_row_rotation=trellis_weight_scale_row_rotation,
+             fc1_trellis_pair_kind=fc1_trellis_pair_kind,
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/fused.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/fused.py
+index b7a80022..7a0069ff 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/fused.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/fused.py
+@@ -13,8 +13,11 @@ from b12x.moe._shared.trellis_codebooks import (
+     normalize_trellis_bits,
+     validate_codebook_bits,
+ )
++from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
+ from b12x.moe._shared.kernels.activations import GEGLU
++from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
+ from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
++from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
+ from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
+ from b12x.moe._shared.kernels.activations import SITU
+ from b12x.moe._shared.kernels.activations import SITU_DEFAULT_BETA
+@@ -100,10 +103,12 @@ class W4A16FusedMoeKernel:
+         swiglu_clamp_after_silu: bool = False,
+         swiglu_alpha: float | None = None,
+         swiglu_beta: float | None = None,
++        relu2_clamp_scale: float | None = None,
+         weight_layout: str = "packed",
+         scale_format: str = "e4m3_k16",
+         w13_layout: str = "w13",
+         trellis_bits: int | float = 3,
++        fc2_trellis_bits: int | float | None = None,
+         trellis_codebook: str = LUT_E4M3,
+         trellis_weight_scale_row_rotation: int | None = None,
+         fc1_trellis_pair_kind: str | None = None,
+@@ -262,6 +267,14 @@ class W4A16FusedMoeKernel:
+             )
+         self.activation = activation
+         self.activation_is_gated = is_gated
++        self.activation_is_clamped_relu2 = activation == CLAMPED_RELU2
++        self.relu2_clamp_scale = (
++            0.0 if relu2_clamp_scale is None else float(relu2_clamp_scale)
++        )
++        if self.activation_is_clamped_relu2 and self.relu2_clamp_scale <= 0.0:
++            raise ValueError(
++                "clamped_relu2 requires a positive relu2_clamp_scale"
++            )
+         self.activation_is_situ = activation == SITU
+         self.activation_is_geglu = activation == GEGLU
+         self.activation_is_swigluoai = activation == SWIGLUOAI_UNINTERLEAVE
+@@ -273,10 +286,20 @@ class W4A16FusedMoeKernel:
+         self.weight_layout = weight_layout
+         if self.weight_layout == "trellis_t256":
+             self.trellis_bits = normalize_trellis_bits(trellis_bits)
++            self.fc2_trellis_bits = (
++                self.trellis_bits
++                if fc2_trellis_bits is None
++                else normalize_trellis_bits(fc2_trellis_bits)
++            )
+         else:
+             if type(trellis_bits) is not int or trellis_bits != 3:
+                 raise ValueError("trellis_bits is only valid for trellis_t256 weights")
++            if fc2_trellis_bits is not None and (
++                type(fc2_trellis_bits) is not int or fc2_trellis_bits != 3
++            ):
++                raise ValueError("fc2_trellis_bits is only valid for trellis_t256 weights")
+             self.trellis_bits = 3
++            self.fc2_trellis_bits = 3
+         self.trellis_codebook = str(trellis_codebook).lower()
+         self.trellis_weight_scale_row_rotation = _normalize_row_rotation(
+             trellis_weight_scale_row_rotation
+@@ -288,6 +311,11 @@ class W4A16FusedMoeKernel:
+                     f"{sorted(_TRELLIS256_CODEBOOKS)}, got {self.trellis_codebook!r}"
+                 )
+             validate_codebook_bits(self.trellis_codebook, self.trellis_bits)
++            validate_codebook_bits(self.trellis_codebook, self.fc2_trellis_bits)
++            if self.fc2_trellis_bits != self.trellis_bits and self.trellis_codebook != MUL1:
++                raise ValueError(
++                    "asymmetric fc2_trellis_bits is supported only for mul1"
++                )
+         self.fc1_trellis_pair_kind = (
+             None
+             if fc1_trellis_pair_kind is None
+@@ -350,14 +378,13 @@ class W4A16FusedMoeKernel:
+                     "intermediate_rotation is only supported for trellis_t256"
+                 )
+             if (
+-                not is_gated
+-                or self.activation_is_swigluoai
++                self.activation_is_swigluoai
+                 or self.activation_is_geglu
+                 or (self.has_swiglu_limit and self.activation_is_situ)
+             ):
+                 raise ValueError(
+                     "intermediate_rotation requires gated silu (with optional "
+-                    "swiglu_limit) or unclamped situ"
++                    "swiglu_limit), unclamped situ, or ungated relu2/clamped_relu2"
+                 )
+             if int(intermediate_size) % 128 != 0:
+                 raise ValueError(
+@@ -416,7 +443,8 @@ class W4A16FusedMoeKernel:
+                     "intermediate Hadamard requires intermediate_size % 128 == 0"
+                 )
+         self.dual_a = bool(
+-            self.intermediate_rotation
++            self.activation_is_gated
++            and self.intermediate_rotation
+             and weight_layout == "trellis_t256"
+             and w13_layout == "trellis_t256_proj"
+         )
+@@ -437,7 +465,11 @@ class W4A16FusedMoeKernel:
+             moe_block_size=moe_block_size,
+             max_m_blocks=max_m_blocks,
+             element_dtype=element_dtype,
+-            epilogue_activation=None if is_gated else "relu2",
++            epilogue_activation=(
++                None
++                if (is_gated or self.intermediate_rotation or self.activation_is_clamped_relu2)
++                else "relu2"
++            ),
+             weight_layout=weight_layout,
+             scale_format=scale_format,
+             w13_layout=w13_layout,
+@@ -493,7 +525,7 @@ class W4A16FusedMoeKernel:
+             weight_layout=weight_layout,
+             scale_format=scale_format,
+             w13_layout=("packed" if weight_layout == "trellis_t256" else w13_layout),
+-            trellis_bits=self.trellis_bits,
++            trellis_bits=self.fc2_trellis_bits,
+             trellis_codebook=self.trellis_codebook,
+             # FC2's N axis is the hidden axis: no up-gate/gate-up rotation.
+             trellis_weight_scale_row_rotation=(
+@@ -652,6 +684,8 @@ class W4A16FusedMoeKernel:
+             self.top_k,
+             self.activation,
+             self.activation_is_gated,
++            self.activation_is_clamped_relu2,
++            self.relu2_clamp_scale,
+             self.activation_is_situ,
+             self.activation_is_geglu,
+             self.activation_is_swigluoai,
+@@ -663,6 +697,7 @@ class W4A16FusedMoeKernel:
+             self.swiglu_beta,
+             self.weight_layout,
+             self.trellis_bits,
++            self.fc2_trellis_bits,
+             self.trellis_codebook,
+             self.fc1_trellis_pair_kind,
+             self.fc2_trellis_pair_kind,
+@@ -920,7 +955,7 @@ class W4A16FusedMoeKernel:
+         rot_rows = Int64(active_m) * Int64(self.top_k)
+         if cutlass.const_expr(self.full_rotation):
+             rot_rows = expert_count
+-        rot_width = 3 * self.intermediate_size
++        rot_width = (3 if self.activation_is_gated else 2) * self.intermediate_size
+         if cutlass.const_expr(self.intermediate_hadamard):
+             rot_width = 6 * self.intermediate_size
+         rot_scales_flat = cute.make_tensor(
+@@ -2040,7 +2075,7 @@ class W4A16FusedMoeKernel:
+                         fc2_bf16_flat[zidx] = zzero
+                         zidx += zstride
+ 
+-        if cutlass.const_expr(self.activation_is_gated):
++        if cutlass.const_expr(self.activation_is_gated or self.intermediate_rotation or self.activation_is_clamped_relu2):
+             self.fc1._run_persistent_gemm(
+                 a_bf16_flat,
+                 a_alt_bf16_flat,
+@@ -2382,29 +2417,29 @@ class W4A16FusedMoeKernel:
+                 sg1 = suh_gate_flat[s_base + Int32(1)].to(cutlass.Float32)
+                 sg2 = suh_gate_flat[s_base + Int32(2)].to(cutlass.Float32)
+                 sg3 = suh_gate_flat[s_base + Int32(3)].to(cutlass.Float32)
+-                su0 = suh_up_flat[s_base + Int32(0)].to(cutlass.Float32)
+-                su1 = suh_up_flat[s_base + Int32(1)].to(cutlass.Float32)
+-                su2 = suh_up_flat[s_base + Int32(2)].to(cutlass.Float32)
+-                su3 = suh_up_flat[s_base + Int32(3)].to(cutlass.Float32)
+-
+                 g0 = cutlass.Float16(x0 * sg0).to(cutlass.Float32)
+                 g1 = cutlass.Float16(x1 * sg1).to(cutlass.Float32)
+                 g2 = cutlass.Float16(x2 * sg2).to(cutlass.Float32)
+                 g3 = cutlass.Float16(x3 * sg3).to(cutlass.Float32)
+-                u0 = cutlass.Float16(x0 * su0).to(cutlass.Float32)
+-                u1 = cutlass.Float16(x1 * su1).to(cutlass.Float32)
+-                u2 = cutlass.Float16(x2 * su2).to(cutlass.Float32)
+-                u3 = cutlass.Float16(x3 * su3).to(cutlass.Float32)
+                 gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
+-                uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                 a_gate_flat[out_base + Int32(0)] = cutlass.Float16(gh0)
+                 a_gate_flat[out_base + Int32(1)] = cutlass.Float16(gh1)
+                 a_gate_flat[out_base + Int32(2)] = cutlass.Float16(gh2)
+                 a_gate_flat[out_base + Int32(3)] = cutlass.Float16(gh3)
+-                a_up_flat[out_base + Int32(0)] = cutlass.Float16(uh0)
+-                a_up_flat[out_base + Int32(1)] = cutlass.Float16(uh1)
+-                a_up_flat[out_base + Int32(2)] = cutlass.Float16(uh2)
+-                a_up_flat[out_base + Int32(3)] = cutlass.Float16(uh3)
++                if cutlass.const_expr(self.activation_is_gated):
++                    su0 = suh_up_flat[s_base + Int32(0)].to(cutlass.Float32)
++                    su1 = suh_up_flat[s_base + Int32(1)].to(cutlass.Float32)
++                    su2 = suh_up_flat[s_base + Int32(2)].to(cutlass.Float32)
++                    su3 = suh_up_flat[s_base + Int32(3)].to(cutlass.Float32)
++                    u0 = cutlass.Float16(x0 * su0).to(cutlass.Float32)
++                    u1 = cutlass.Float16(x1 * su1).to(cutlass.Float32)
++                    u2 = cutlass.Float16(x2 * su2).to(cutlass.Float32)
++                    u3 = cutlass.Float16(x3 * su3).to(cutlass.Float32)
++                    uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
++                    a_up_flat[out_base + Int32(0)] = cutlass.Float16(uh0)
++                    a_up_flat[out_base + Int32(1)] = cutlass.Float16(uh1)
++                    a_up_flat[out_base + Int32(2)] = cutlass.Float16(uh2)
++                    a_up_flat[out_base + Int32(3)] = cutlass.Float16(uh3)
+             unit += gw_stride
+ 
+     @cute.jit
+@@ -2787,7 +2822,7 @@ class W4A16FusedMoeKernel:
+             route_count = live_routes
+         fc1_cols = Int32(self.fc1_cols)
+         isz = Int32(self.intermediate_size)
+-        rot_row = Int32(3 * self.intermediate_size)
++        rot_row = Int32((3 if self.activation_is_gated else 2) * self.intermediate_size)
+         gwarp = cta * warps_per_cta + warp_in_cta
+         gw_stride = grid_x * warps_per_cta
+         total_units = route_count * nblk
+@@ -2820,99 +2855,133 @@ class W4A16FusedMoeKernel:
+             if row >= Int32(0) and row < live_routes and expert >= Int32(0):
+                 col0 = blk * Int32(128) + elem
+                 g_base = row * fc1_cols + col0
+-                u_base = g_base + isz
+                 s_base = expert * rot_row + col0
+                 g0 = fc1_bf16_flat[g_base + Int32(0)].to(cutlass.Float32)
+                 g1 = fc1_bf16_flat[g_base + Int32(1)].to(cutlass.Float32)
+                 g2 = fc1_bf16_flat[g_base + Int32(2)].to(cutlass.Float32)
+                 g3 = fc1_bf16_flat[g_base + Int32(3)].to(cutlass.Float32)
+-                u0 = fc1_bf16_flat[u_base + Int32(0)].to(cutlass.Float32)
+-                u1 = fc1_bf16_flat[u_base + Int32(1)].to(cutlass.Float32)
+-                u2 = fc1_bf16_flat[u_base + Int32(2)].to(cutlass.Float32)
+-                u3 = fc1_bf16_flat[u_base + Int32(3)].to(cutlass.Float32)
+                 gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
+-                uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                 svg0 = rot_scales_flat[s_base + Int32(0)].to(cutlass.Float32)
+                 svg1 = rot_scales_flat[s_base + Int32(1)].to(cutlass.Float32)
+                 svg2 = rot_scales_flat[s_base + Int32(2)].to(cutlass.Float32)
+                 svg3 = rot_scales_flat[s_base + Int32(3)].to(cutlass.Float32)
+-                svu0 = rot_scales_flat[s_base + isz + Int32(0)].to(cutlass.Float32)
+-                svu1 = rot_scales_flat[s_base + isz + Int32(1)].to(cutlass.Float32)
+-                svu2 = rot_scales_flat[s_base + isz + Int32(2)].to(cutlass.Float32)
+-                svu3 = rot_scales_flat[s_base + isz + Int32(3)].to(cutlass.Float32)
+                 ig0 = gh0 * svg0
+                 ig1 = gh1 * svg1
+                 ig2 = gh2 * svg2
+                 ig3 = gh3 * svg3
+-                iu0 = uh0 * svu0
+-                iu1 = uh1 * svu1
+-                iu2 = uh2 * svu2
+-                iu3 = uh3 * svu3
+-                down = isz + isz
+-                sd0 = rot_scales_flat[s_base + down + Int32(0)].to(cutlass.Float32)
+-                sd1 = rot_scales_flat[s_base + down + Int32(1)].to(cutlass.Float32)
+-                sd2 = rot_scales_flat[s_base + down + Int32(2)].to(cutlass.Float32)
+-                sd3 = rot_scales_flat[s_base + down + Int32(3)].to(cutlass.Float32)
+-                if cutlass.const_expr(self.activation_is_situ):
+-                    beta = cutlass.Float32(SITU_DEFAULT_BETA)
+-                    linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
+-                    a0 = (
+-                        beta
+-                        * cute.math.tanh(ig0 / beta, fastmath=self.fast_math)
+-                        * self._sigmoid_f32(ig0)
+-                        * linear_beta
+-                        * cute.math.tanh(iu0 / linear_beta, fastmath=self.fast_math)
+-                        * sd0
+-                    )
+-                    a1 = (
+-                        beta
+-                        * cute.math.tanh(ig1 / beta, fastmath=self.fast_math)
+-                        * self._sigmoid_f32(ig1)
+-                        * linear_beta
+-                        * cute.math.tanh(iu1 / linear_beta, fastmath=self.fast_math)
+-                        * sd1
+-                    )
+-                    a2 = (
+-                        beta
+-                        * cute.math.tanh(ig2 / beta, fastmath=self.fast_math)
+-                        * self._sigmoid_f32(ig2)
+-                        * linear_beta
+-                        * cute.math.tanh(iu2 / linear_beta, fastmath=self.fast_math)
+-                        * sd2
+-                    )
+-                    a3 = (
+-                        beta
+-                        * cute.math.tanh(ig3 / beta, fastmath=self.fast_math)
+-                        * self._sigmoid_f32(ig3)
+-                        * linear_beta
+-                        * cute.math.tanh(iu3 / linear_beta, fastmath=self.fast_math)
+-                        * sd3
+-                    )
++                if cutlass.const_expr(not self.activation_is_gated):
++                    sd0 = rot_scales_flat[s_base + isz + Int32(0)].to(cutlass.Float32)
++                    sd1 = rot_scales_flat[s_base + isz + Int32(1)].to(cutlass.Float32)
++                    sd2 = rot_scales_flat[s_base + isz + Int32(2)].to(cutlass.Float32)
++                    sd3 = rot_scales_flat[s_base + isz + Int32(3)].to(cutlass.Float32)
++                    if cutlass.const_expr(self.activation_is_clamped_relu2):
++                        cscale = cutlass.Float32(self.relu2_clamp_scale)
++                        cinv = cutlass.Float32(1.0 / self.relu2_clamp_scale)
++                        r0 = cscale * cute.math.tanh(ig0 * cinv, fastmath=self.fast_math)
++                        r1 = cscale * cute.math.tanh(ig1 * cinv, fastmath=self.fast_math)
++                        r2 = cscale * cute.math.tanh(ig2 * cinv, fastmath=self.fast_math)
++                        r3 = cscale * cute.math.tanh(ig3 * cinv, fastmath=self.fast_math)
++                        if r0 < cutlass.Float32(0.0):
++                            r0 = cutlass.Float32(0.0)
++                        if r1 < cutlass.Float32(0.0):
++                            r1 = cutlass.Float32(0.0)
++                        if r2 < cutlass.Float32(0.0):
++                            r2 = cutlass.Float32(0.0)
++                        if r3 < cutlass.Float32(0.0):
++                            r3 = cutlass.Float32(0.0)
++                        a0 = (r0 * r0) * sd0
++                        a1 = (r1 * r1) * sd1
++                        a2 = (r2 * r2) * sd2
++                        a3 = (r3 * r3) * sd3
++                    else:
++                        r0 = ig0 if ig0 > cutlass.Float32(0.0) else cutlass.Float32(0.0)
++                        r1 = ig1 if ig1 > cutlass.Float32(0.0) else cutlass.Float32(0.0)
++                        r2 = ig2 if ig2 > cutlass.Float32(0.0) else cutlass.Float32(0.0)
++                        r3 = ig3 if ig3 > cutlass.Float32(0.0) else cutlass.Float32(0.0)
++                        a0 = (r0 * r0) * sd0
++                        a1 = (r1 * r1) * sd1
++                        a2 = (r2 * r2) * sd2
++                        a3 = (r3 * r3) * sd3
+                 else:
+-                    ig0, iu0 = self._clamp_swiglu_inputs(ig0, iu0)
+-                    ig1, iu1 = self._clamp_swiglu_inputs(ig1, iu1)
+-                    ig2, iu2 = self._clamp_swiglu_inputs(ig2, iu2)
+-                    ig3, iu3 = self._clamp_swiglu_inputs(ig3, iu3)
+-                    s0 = self._silu_f32(ig0)
+-                    s1 = self._silu_f32(ig1)
+-                    s2 = self._silu_f32(ig2)
+-                    s3 = self._silu_f32(ig3)
+-                    if cutlass.const_expr(
+-                        self.has_swiglu_limit and self.swiglu_clamp_after_silu
+-                    ):
+-                        limit = cutlass.Float32(self.swiglu_limit)
+-                        if s0 > limit:
+-                            s0 = limit
+-                        if s1 > limit:
+-                            s1 = limit
+-                        if s2 > limit:
+-                            s2 = limit
+-                        if s3 > limit:
+-                            s3 = limit
+-                    a0 = s0 * iu0 * sd0
+-                    a1 = s1 * iu1 * sd1
+-                    a2 = s2 * iu2 * sd2
+-                    a3 = s3 * iu3 * sd3
++                    u_base = g_base + isz
++                    u0 = fc1_bf16_flat[u_base + Int32(0)].to(cutlass.Float32)
++                    u1 = fc1_bf16_flat[u_base + Int32(1)].to(cutlass.Float32)
++                    u2 = fc1_bf16_flat[u_base + Int32(2)].to(cutlass.Float32)
++                    u3 = fc1_bf16_flat[u_base + Int32(3)].to(cutlass.Float32)
++                    uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
++                    svu0 = rot_scales_flat[s_base + isz + Int32(0)].to(cutlass.Float32)
++                    svu1 = rot_scales_flat[s_base + isz + Int32(1)].to(cutlass.Float32)
++                    svu2 = rot_scales_flat[s_base + isz + Int32(2)].to(cutlass.Float32)
++                    svu3 = rot_scales_flat[s_base + isz + Int32(3)].to(cutlass.Float32)
++                    iu0 = uh0 * svu0
++                    iu1 = uh1 * svu1
++                    iu2 = uh2 * svu2
++                    iu3 = uh3 * svu3
++                    down = isz + isz
++                    sd0 = rot_scales_flat[s_base + down + Int32(0)].to(cutlass.Float32)
++                    sd1 = rot_scales_flat[s_base + down + Int32(1)].to(cutlass.Float32)
++                    sd2 = rot_scales_flat[s_base + down + Int32(2)].to(cutlass.Float32)
++                    sd3 = rot_scales_flat[s_base + down + Int32(3)].to(cutlass.Float32)
++                    if cutlass.const_expr(self.activation_is_situ):
++                        beta = cutlass.Float32(SITU_DEFAULT_BETA)
++                        linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
++                        a0 = (
++                            beta
++                            * cute.math.tanh(ig0 / beta, fastmath=self.fast_math)
++                            * self._sigmoid_f32(ig0)
++                            * linear_beta
++                            * cute.math.tanh(iu0 / linear_beta, fastmath=self.fast_math)
++                            * sd0
++                        )
++                        a1 = (
++                            beta
++                            * cute.math.tanh(ig1 / beta, fastmath=self.fast_math)
++                            * self._sigmoid_f32(ig1)
++                            * linear_beta
++                            * cute.math.tanh(iu1 / linear_beta, fastmath=self.fast_math)
++                            * sd1
++                        )
++                        a2 = (
++                            beta
++                            * cute.math.tanh(ig2 / beta, fastmath=self.fast_math)
++                            * self._sigmoid_f32(ig2)
++                            * linear_beta
++                            * cute.math.tanh(iu2 / linear_beta, fastmath=self.fast_math)
++                            * sd2
++                        )
++                        a3 = (
++                            beta
++                            * cute.math.tanh(ig3 / beta, fastmath=self.fast_math)
++                            * self._sigmoid_f32(ig3)
++                            * linear_beta
++                            * cute.math.tanh(iu3 / linear_beta, fastmath=self.fast_math)
++                            * sd3
++                        )
++                    else:
++                        ig0, iu0 = self._clamp_swiglu_inputs(ig0, iu0)
++                        ig1, iu1 = self._clamp_swiglu_inputs(ig1, iu1)
++                        ig2, iu2 = self._clamp_swiglu_inputs(ig2, iu2)
++                        ig3, iu3 = self._clamp_swiglu_inputs(ig3, iu3)
++                        s0 = self._silu_f32(ig0)
++                        s1 = self._silu_f32(ig1)
++                        s2 = self._silu_f32(ig2)
++                        s3 = self._silu_f32(ig3)
++                        if cutlass.const_expr(
++                            self.has_swiglu_limit and self.swiglu_clamp_after_silu
++                        ):
++                            limit = cutlass.Float32(self.swiglu_limit)
++                            if s0 > limit:
++                                s0 = limit
++                            if s1 > limit:
++                                s1 = limit
++                            if s2 > limit:
++                                s2 = limit
++                            if s3 > limit:
++                                s3 = limit
++                        a0 = s0 * iu0 * sd0
++                        a1 = s1 * iu1 * sd1
++                        a2 = s2 * iu2 * sd2
++                        a3 = s3 * iu3 * sd3
+                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
+                 out_base = row * isz + col0
+                 activated_bf16_flat[out_base + Int32(0)] = self._cast_elem(o0)
+@@ -3419,6 +3488,10 @@ class W4A16FusedMoeKernel:
+                     )
+             else:
+                 x = fc1_bf16_flat[idx].to(cutlass.Float32)
++                if cutlass.const_expr(self.activation_is_clamped_relu2):
++                    cscale = cutlass.Float32(self.relu2_clamp_scale)
++                    cinv = cutlass.Float32(1.0 / self.relu2_clamp_scale)
++                    x = cscale * cute.math.tanh(x * cinv, fastmath=self.fast_math)
+                 if x < cutlass.Float32(0.0):
+                     x = cutlass.Float32(0.0)
+                 activated_bf16_flat[idx] = self._cast_elem(x * x)
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/fused_launch.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/fused_launch.py
+index 42d42874..01a04542 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/fused_launch.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/fused_launch.py
+@@ -101,10 +101,12 @@ def compile_w4a16_fused_moe(
+     swiglu_clamp_after_silu: bool = False,
+     swiglu_alpha: float | None = None,
+     swiglu_beta: float | None = None,
++    relu2_clamp_scale: float | None = None,
+     weight_layout: str = "packed",
+     scale_format: str = "e4m3_k16",
+     w13_layout: str = "w13",
+     trellis_bits: int | float = 3,
++    fc2_trellis_bits: int | float | None = None,
+     trellis_codebook: str = LUT_E4M3,
+     trellis_weight_scale_row_rotation: int | None = None,
+     fc1_trellis_pair_kind: str | None = None,
+@@ -169,17 +171,29 @@ def compile_w4a16_fused_moe(
+             trellis_bits = normalize_trellis_bits(
+                 trellis_bits, allowed=_TRELLIS256_BITS
+             )
++            resolved_fc2_bits = normalize_trellis_bits(
++                trellis_bits if fc2_trellis_bits is None else fc2_trellis_bits,
++                allowed=_TRELLIS256_BITS,
++            )
+         except ValueError as exc:
+             raise ValueError(
+-                f"trellis_t256 bits must be one of {_TRELLIS256_BITS}, got {trellis_bits!r}"
++                f"trellis_t256 bits must be one of {_TRELLIS256_BITS}, got {trellis_bits!r}/{fc2_trellis_bits!r}"
+             ) from exc
+     else:
+         if type(trellis_bits) is not int or trellis_bits != 3:
+             raise ValueError("trellis_bits is only valid for trellis_t256 weights")
++        if fc2_trellis_bits is not None and (
++            type(fc2_trellis_bits) is not int or fc2_trellis_bits != 3
++        ):
++            raise ValueError("fc2_trellis_bits is only valid for trellis_t256 weights")
++        resolved_fc2_bits = 3
+     # Existing 3-bpw and half-bit scheduling is conservatively planned as 4 bpw;
+     # only 5/6-bpw widen the shared-memory footprint estimate.
+     weight_bits = (
+-        trellis_planner_weight_bits(trellis_bits)
++        max(
++            trellis_planner_weight_bits(trellis_bits),
++            trellis_planner_weight_bits(resolved_fc2_bits),
++        )
+         if weight_layout == "trellis_t256"
+         else 4
+     )
+@@ -237,6 +251,7 @@ def compile_w4a16_fused_moe(
+             )
+     if weight_layout == "trellis_t256":
+         validate_codebook_bits(str(trellis_codebook).lower(), trellis_bits)
++        validate_codebook_bits(str(trellis_codebook).lower(), resolved_fc2_bits)
+     if intermediate_hadamard and not full_rotation:
+         raise ValueError("intermediate_hadamard requires full_rotation")
+     if intermediate_hadamard and (
+@@ -552,10 +567,12 @@ def compile_w4a16_fused_moe(
+         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+         swiglu_alpha=swiglu_alpha,
+         swiglu_beta=swiglu_beta,
++        relu2_clamp_scale=relu2_clamp_scale,
+         weight_layout=weight_layout,
+         scale_format=scale_format,
+         w13_layout=w13_layout,
+         trellis_bits=trellis_bits,
++        fc2_trellis_bits=resolved_fc2_bits,
+         trellis_codebook=trellis_codebook,
+         trellis_weight_scale_row_rotation=trellis_weight_scale_row_rotation,
+         fc1_trellis_pair_kind=fc1_trellis_pair_kind,
+@@ -861,6 +878,8 @@ def compile_w4a16_fused_moe(
+         intermediate_rotation=intermediate_rotation,
+         dual_a=kernel.dual_a,
+         trellis_bits=trellis_bits,
++        fc2_trellis_bits=resolved_fc2_bits,
++        relu2_clamp_scale=relu2_clamp_scale,
+         trellis_codebook=kernel.trellis_codebook,
+         trellis_weight_scale_row_rotation=kernel.trellis_weight_scale_row_rotation,
+         fc1_trellis_pair_kind=kernel.fc1_trellis_pair_kind,
+@@ -945,6 +964,8 @@ def _w4a16_fused_moe_launch_flat(
+     intermediate_rotation: bool = False,
+     a_input_up: torch.Tensor | None = None,
+     trellis_bits: int | float = 3,
++    fc2_trellis_bits: int | float | None = None,
++    relu2_clamp_scale: float | None = None,
+     trellis_codebook: str = LUT_E4M3,
+     trellis_weight_scale_row_rotation: int | None = None,
+     fc1_trellis_pair_kind: str | None = None,
+@@ -974,8 +995,11 @@ def _w4a16_fused_moe_launch_flat(
+     trellis_weight_scale_row_rotation = _normalize_row_rotation(
+         trellis_weight_scale_row_rotation
+     )
++    norm_activation = normalize_moe_activation(activation)
++    is_gated = is_gated_moe_activation(norm_activation)
+     dual_a = bool(
+-        intermediate_rotation
++        is_gated
++        and intermediate_rotation
+         and weight_layout == "trellis_t256"
+         and w13_layout == "trellis_t256_proj"
+     )
+@@ -1007,7 +1031,9 @@ def _w4a16_fused_moe_launch_flat(
+         ):
+             raise ValueError("rot_scales must be contiguous fp16 on the input device")
+         rot_rows = int(num_experts) if full_rotation else int(m) * int(topk)
+-        rot_width = (6 if intermediate_hadamard else 3) * int(intermediate_size)
++        rot_width = (
++            6 if intermediate_hadamard else (3 if is_gated else 2)
++        ) * int(intermediate_size)
+         min_rot_elems = rot_rows * rot_width
+         if int(rot_scales.numel()) < min_rot_elems:
+             raise ValueError(
+@@ -1022,12 +1048,13 @@ def _w4a16_fused_moe_launch_flat(
+         raise ValueError(
+             "exact projection-major trellis_t256 rotation requires a_input_up"
+         )
+-    if full_rotation and not external_input_boundary and a_input_up is None:
++    if full_rotation and is_gated and not external_input_boundary and a_input_up is None:
+         raise ValueError("full_rotation launch requires a distinct up A scratch")
+     if a_input_up is None:
+         a_input_up = a_input
+     if (
+         full_rotation
++        and is_gated
+         and not external_input_boundary
+         and not intermediate_hadamard
+         and a_input_up.data_ptr() == a_input.data_ptr()
+@@ -1037,7 +1064,6 @@ def _w4a16_fused_moe_launch_flat(
+         raise ValueError("full_rotation launch requires the raw rotation input")
+     if rotation_input is None:
+         rotation_input = a_input
+-    norm_activation = normalize_moe_activation(activation)
+     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
+         norm_activation,
+         swiglu_limit,
+@@ -1055,12 +1081,16 @@ def _w4a16_fused_moe_launch_flat(
+     )
+     broadcast_suh = False
+     if full_rotation:
+-        if suh_gate_table is None or suh_up_table is None:
++        if suh_gate_table is None:
++            raise ValueError("full_rotation launch requires suh_gate_table")
++        if is_gated and suh_up_table is None:
+             raise ValueError(
+                 "full_rotation launch requires suh_gate_table and suh_up_table"
+             )
+         suh_gate_arg = suh_gate_table.reshape(-1)
+-        suh_up_arg = suh_up_table.reshape(-1)
++        suh_up_arg = (
++            suh_gate_arg if suh_up_table is None else suh_up_table.reshape(-1)
++        )
+         broadcast_suh = suh_gate_arg.numel() == hidden_size
+         if broadcast_suh != (suh_up_arg.numel() == hidden_size):
+             raise ValueError(
+@@ -1077,9 +1107,16 @@ def _w4a16_fused_moe_launch_flat(
+     norm_row_rotation = trellis_weight_scale_row_rotation
+     if weight_layout == "trellis_t256":
+         trellis_bits = normalize_trellis_bits(trellis_bits, allowed=_TRELLIS256_BITS)
++        resolved_fc2_bits = normalize_trellis_bits(
++            trellis_bits if fc2_trellis_bits is None else fc2_trellis_bits,
++            allowed=_TRELLIS256_BITS,
++        )
+         validate_codebook_bits(norm_codebook, trellis_bits)
++        validate_codebook_bits(norm_codebook, resolved_fc2_bits)
+     elif type(trellis_bits) is not int or trellis_bits != 3:
+         raise ValueError("trellis_bits is only valid for trellis_t256 weights")
++    else:
++        resolved_fc2_bits = 3
+     if launcher is not None:
+         if launcher.broadcast_suh != broadcast_suh:
+             raise ValueError(
+@@ -1168,12 +1205,20 @@ def _w4a16_fused_moe_launch_flat(
+             )
+         if weight_layout == "trellis_t256" and (
+             launcher.trellis_bits,
++            normalize_trellis_bits(
++                launcher.trellis_bits
++                if getattr(launcher, "fc2_trellis_bits", None) is None
++                else launcher.fc2_trellis_bits
++            ),
++            getattr(launcher, "relu2_clamp_scale", None),
+             str(launcher.trellis_codebook).lower(),
+             getattr(launcher, "trellis_weight_scale_row_rotation", None),
+             launcher.fc1_trellis_pair_kind,
+             launcher.fc2_trellis_pair_kind,
+         ) != (
+             trellis_bits,
++            resolved_fc2_bits,
++            relu2_clamp_scale,
+             norm_codebook,
+             norm_row_rotation,
+             norm_fc1_pair,
+@@ -1217,7 +1262,7 @@ def _w4a16_fused_moe_launch_flat(
+             num_experts=int(num_experts),
+             size_k=int(intermediate_size),
+             size_n=int(hidden_size),
+-            trellis_bits=trellis_bits,
++            trellis_bits=resolved_fc2_bits,
+             pair_kind=norm_fc2_pair,
+         )
+         w13_arg = _validate_trellis256_payload_u32(
+@@ -1366,10 +1411,12 @@ def _w4a16_fused_moe_launch_flat(
+         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+         swiglu_alpha=swiglu_alpha,
+         swiglu_beta=swiglu_beta,
++        relu2_clamp_scale=relu2_clamp_scale,
+         weight_layout=weight_layout,
+         scale_format=scale_format,
+         w13_layout=w13_layout,
+         trellis_bits=trellis_bits,
++        fc2_trellis_bits=resolved_fc2_bits,
+         trellis_codebook=trellis_codebook,
+         trellis_weight_scale_row_rotation=trellis_weight_scale_row_rotation,
+         fc1_trellis_pair_kind=fc1_trellis_pair_kind,
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/gemm.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/gemm.py
+index af64026f..a286be9d 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/gemm.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/gemm.py
+@@ -615,8 +615,8 @@ class W4A16GemmKernel:
+                 "dual_a is only valid for projection-major trellis_t256 FC1"
+             )
+         self.route_major_a = bool(route_major_a)
+-        if self.route_major_a and not self.dual_a:
+-            raise ValueError("route_major_a requires the exact dual-A FC1 path")
++        if self.route_major_a and not (self.dual_a or self.weight_layout_trellis256):
++            raise ValueError("route_major_a requires the trellis_t256 FC1 path")
+         self.fused_topk_sum = bool(fused_topk_sum)
+         self.fused_sum_fp32 = bool(fused_sum_fp32)
+         self.fused_sum_router_weights_fp32 = bool(fused_sum_fp32 and _FP32_TOPK_WEIGHTS)
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/types.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/types.py
+index 7f45ed27..0cd35acf 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/types.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel/types.py
+@@ -97,6 +97,8 @@ class W4A16FusedMoeCompileResult:
+     intermediate_rotation: bool = False
+     dual_a: bool = False
+     trellis_bits: int | float = 3
++    fc2_trellis_bits: int | float | None = None
++    relu2_clamp_scale: float | None = None
+     trellis_codebook: str = LUT_E4M3
+     trellis_weight_scale_row_rotation: int | None = None
+     fc1_trellis_pair_kind: str | None = None
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/prepare.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/prepare.py
+index ce630ddb..aa56608f 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/prepare.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/prepare.py
+@@ -146,6 +146,7 @@ class TrellisWeightState:
+ 
+     codebook: str
+     bits: int | float
++    fc2_bits: int | float | None = None
+     #: Set when the released container carries a UE8M0/K32 weight-scale plane
+     #: (``procedural_npk``). The FC1 payload's N axis is gate-up while the
+     #: stored plane is up-gate, so the FC1 lookup rotates the plane row by this
+@@ -220,6 +221,12 @@ class PreparedW4A16MoeWeights:
+     def trellis_bits(self) -> int | float:
+         return 3 if self.trellis is None else self.trellis.bits
+ 
++    @property
++    def fc2_trellis_bits(self) -> int | float:
++        if self.trellis is None:
++            return 3
++        return self.trellis.bits if self.trellis.fc2_bits is None else self.trellis.fc2_bits
++
+     @property
+     def fc1_trellis_pair_kind(self) -> str | None:
+         return None if self.trellis is None else self.trellis.fc1_pair_kind
+@@ -1675,6 +1682,7 @@ def prepare_trellis256_moe_weights(
+     params_dtype: torch.dtype = torch.bfloat16,
+     w13_layout: str = "packed",
+     trellis_bits: int | float | None = None,
++    fc2_trellis_bits: int | float | None = None,
+     dummy_scale: torch.Tensor | None = None,
+     codebook: str | int = "mcg",
+     w13_block_scale: torch.Tensor | None = None,
+@@ -1722,6 +1730,18 @@ def prepare_trellis256_moe_weights(
+                 f"trellis_t256 bits must be one of {TRELLIS256_BITS}, "
+                 f"got {trellis_bits!r}"
+             ) from exc
++    if fc2_trellis_bits is None:
++        requested_fc2_bits: int | float | None = None
++    else:
++        try:
++            requested_fc2_bits = normalize_trellis_bits(
++                fc2_trellis_bits, allowed=TRELLIS256_BITS
++            )
++        except ValueError as exc:
++            raise ValueError(
++                f"trellis_t256 fc2 bits must be one of {TRELLIS256_BITS}, "
++                f"got {fc2_trellis_bits!r}"
++            ) from exc
+     if num_experts <= 0:
+         raise ValueError(f"trellis_t256 requires num_experts > 0, got {num_experts}")
+     if hidden_size <= 0 or intermediate_size <= 0:
+@@ -1785,6 +1805,9 @@ def prepare_trellis256_moe_weights(
+     synthetic = not have_w13
+     if synthetic:
+         resolved_trellis_bits = requested_trellis_bits or 3
++        resolved_fc2_bits = (
++            resolved_trellis_bits if requested_fc2_bits is None else requested_fc2_bits
++        )
+         if device is None:
+             raise ValueError(
+                 "device is required when synthesizing trellis_t256 oracle weights"
+@@ -1803,6 +1826,7 @@ def prepare_trellis256_moe_weights(
+         generator = torch.Generator(device=resolved_device)
+         generator.manual_seed(int(seed))
+         tile_u32 = trellis_tile_u32(resolved_trellis_bits)
++        fc2_tile_u32 = trellis_tile_u32(resolved_fc2_bits)
+         if w13_layout == "trellis_t256_proj":
+             w13_i32_shape = (
+                 2,
+@@ -1822,7 +1846,7 @@ def prepare_trellis256_moe_weights(
+             num_experts,
+             intermediate_size // 16,
+             hidden_size // 16,
+-            tile_u32,
++            fc2_tile_u32,
+         )
+         packed_w13 = _trellis256_random_native_tensor(
+             w13_i32_shape, device=resolved_device, generator=generator
+@@ -1834,16 +1858,23 @@ def prepare_trellis256_moe_weights(
+         assert w13 is not None and w2 is not None
+         w13_bits = _trellis256_bits_from_native_tensor(w13, name="w13")
+         w2_bits = _trellis256_bits_from_native_tensor(w2, name="w2")
+-        if w13_bits != w2_bits:
++        if w13_bits != w2_bits and normalized_codebook != MUL1:
+             raise ValueError(
+-                f"trellis_t256 w13/w2 bitrate mismatch: {w13_bits} vs {w2_bits}"
++                f"trellis_t256 w13/w2 bitrate mismatch: {w13_bits} vs {w2_bits} "
++                f"(asymmetric rates require codebook='mul1', got {normalized_codebook!r})"
+             )
+         resolved_trellis_bits = w13_bits
++        resolved_fc2_bits = w2_bits
+         if resolved_trellis_bits not in TRELLIS256_BITS:
+             raise ValueError(
+                 f"trellis_t256 tensors must encode one of {TRELLIS256_BITS} bpw, "
+                 f"got {resolved_trellis_bits}"
+             )
++        if resolved_fc2_bits not in TRELLIS256_BITS:
++            raise ValueError(
++                f"trellis_t256 w2 tensors must encode one of {TRELLIS256_BITS} bpw, "
++                f"got {resolved_fc2_bits}"
++            )
+         if (
+             requested_trellis_bits is not None
+             and requested_trellis_bits != resolved_trellis_bits
+@@ -1852,6 +1883,14 @@ def prepare_trellis256_moe_weights(
+                 "explicit trellis_bits disagrees with native tensor shape: "
+                 f"requested={requested_trellis_bits}, inferred={resolved_trellis_bits}"
+             )
++        if (
++            requested_fc2_bits is not None
++            and requested_fc2_bits != resolved_fc2_bits
++        ):
++            raise ValueError(
++                "explicit fc2_trellis_bits disagrees with native tensor shape: "
++                f"requested={requested_fc2_bits}, inferred={resolved_fc2_bits}"
++            )
+         resolved_device = w13.device
+         if resolved_device.type != "cuda":
+             raise ValueError(
+@@ -1902,22 +1941,31 @@ def prepare_trellis256_moe_weights(
+             w2,
+             name="w2",
+             expected_prefix_shape=expected_w2_prefix,
+-            trellis_bits=resolved_trellis_bits,
++            trellis_bits=resolved_fc2_bits,
+             device=resolved_device,
+         )
+ 
+     have_gate_suh = gate_suh is not None
+     have_up_suh = up_suh is not None
+-    if have_gate_suh != have_up_suh:
+-        raise ValueError(
+-            "trellis_t256 projection input scales require both gate_suh and up_suh"
+-        )
+-    if have_gate_suh:
+-        if w13_layout != "trellis_t256_proj":
++    if is_gated:
++        if have_gate_suh != have_up_suh:
++            raise ValueError(
++                "trellis_t256 projection input scales require both gate_suh and up_suh"
++            )
++        if have_gate_suh and w13_layout != "trellis_t256_proj":
+             raise ValueError(
+                 "trellis_t256 gate_suh/up_suh bindings require "
+                 "w13_layout='trellis_t256_proj'"
+             )
++    else:
++        if have_gate_suh and not have_up_suh:
++            up_suh = gate_suh
++            have_up_suh = True
++        elif have_up_suh and not have_gate_suh:
++            raise ValueError(
++                "non-gated trellis_t256 input rotation requires gate_suh"
++            )
++    if have_gate_suh:
+         assert gate_suh is not None and up_suh is not None
+         for name, scale in (("gate_suh", gate_suh), ("up_suh", up_suh)):
+             if scale.device != resolved_device:
+@@ -1961,15 +2009,15 @@ def prepare_trellis256_moe_weights(
+         )
+     if have_full_rotation:
+         assert intermediate_rotations is not None and down_svh is not None
+-        # Projection order is part of the execution ABI: gate/up are FC1
+-        # output scales and down is the FC2 input scale.  In particular,
+-        # SiTU's nonlinear up branch makes the last two blocks noncommutative.
+-        # intermediate_rotations = [gate_svh, up_svh, down_suh].
++        # Projection order is part of the execution ABI:
++        # gated: [gate_svh, up_svh, down_suh] -> (E, 3 * I)
++        # ungated: [w1_svh, w2_suh] -> (E, 2 * I)
++        inter_mult = 3 if is_gated else 2
+         for name, scale, shapes in (
+             (
+                 "intermediate_rotations",
+                 intermediate_rotations,
+-                ((num_experts, 3 * intermediate_size),),
++                ((num_experts, inter_mult * intermediate_size),),
+             ),
+             (
+                 "down_svh",
+@@ -2014,6 +2062,7 @@ def prepare_trellis256_moe_weights(
+             )
+ 
+     validate_codebook_bits(normalized_codebook, resolved_trellis_bits)
++    validate_codebook_bits(normalized_codebook, resolved_fc2_bits)
+     alloc = torch.empty if allocate is None else allocate
+     if dummy_scale is None:
+         dummy_scale = alloc((4,), dtype=torch.uint8, device=resolved_device).zero_()
+@@ -2096,6 +2145,7 @@ def prepare_trellis256_moe_weights(
+         trellis=TrellisWeightState(
+             codebook=normalized_codebook,
+             bits=resolved_trellis_bits,
++            fc2_bits=resolved_fc2_bits,
+             weight_block_scale_row_rotation=block_scale_row_rotation,
+             gate_suh=gate_suh,
+             up_suh=up_suh,
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/_impl.py b/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
+index b06a2926..e0c78e25 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
+@@ -334,6 +334,7 @@ class TPW4A16Workspace:
+     kernel_workspace: torch.Tensor | None = None
+     full_rotation: bool = False
+     trellis_bits: int | float = 3
++    fc2_trellis_bits: int | float | None = None
+     trellis_tile_config: tuple[int, int, int, int] | None = None
+     trellis_pair_kinds: frozenset[str] | None = None
+     trellis_codebook: str | None = None
+@@ -931,8 +932,10 @@ class _TPCoreWorkspacePlan:
+     full_rotation: bool = False
+     projection_mixed_trellis: bool = False
+     exl3_roofline: bool = False
++    exl3_mul1_mxfp8: bool = False
+     exl3_prefill_mode: str = "w2a16"
+     trellis_bits: int | float = 3
++    fc2_trellis_bits: int | float | None = None
+     trellis_tile_config: tuple[int, int, int, int] | None = None
+     trellis_pair_kinds: frozenset[str] | None = None
+     trellis_codebook: str | None = None
+@@ -994,6 +997,7 @@ class TPMoEPlan:
+     reserve_sms: int = 0
+     skip_zero_scatter: bool = False
+     trellis_bits: int | float | None = None
++    fc2_trellis_bits: int | float | None = None
+     trellis_codebook: str | None = None
+     trellis_tile_config: tuple[int, int, int, int] | None = None
+ 
+@@ -1240,6 +1244,7 @@ class TPMoEScratchPlan:
+         default=(), repr=False
+     )
+     _exl3_roofline_launches: object | None = field(default=None, repr=False)
++    _exl3_mul1_mxfp8_launches: object | None = field(default=None, repr=False)
+     _prewarmed_route_pack_launches: object | None = field(default=None, repr=False)
+ 
+     @property
+@@ -1446,6 +1451,22 @@ class TPMoEScratchPlan:
+                 route_expert_map=route_expert_map,
+                 output_expert_map=output_expert_map,
+             )
++        if self._core_workspace_plan.exl3_mul1_mxfp8:
++            return _bind_exl3_mul1_mxfp8_from_views(
++                scratch_plan=self,
++                tensors=tensors,
++                a=a,
++                experts=experts,
++                topk_weights=topk_weights,
++                topk_ids=topk_ids,
++                output=output,
++                input_scales_static=input_scales_static,
++                fast_math=fast_math,
++                activation_amax=activation_amax,
++                layer_idx=layer_idx,
++                route_expert_map=route_expert_map,
++                output_expert_map=output_expert_map,
++            )
+         if fast_math is None and self.caps.quant_mode == "w4a16":
+             fast_math = self.caps.w4a16_fast_math
+         # Full-rotation Trellis materialization owns its resolved native
+@@ -1724,6 +1745,8 @@ class TPMoEFP4Binding:
+     mixed_trellis_buffers: object | None = None
+     exl3_roofline_launches: object | None = None
+     exl3_roofline_buffers: object | None = None
++    exl3_mul1_mxfp8_launches: object | None = None
++    exl3_mul1_mxfp8_buffers: object | None = None
+     compiler_scratch: torch.Tensor | None = None
+     compiler_a4_prefill: bool | None = None
+     share_csf_sfb: bool = False
+@@ -3815,6 +3838,28 @@ def _binding_uses_asym_csf_phase2(binding) -> bool:
+         return False
+     if binding.implementation != "dynamic":
+         return False
++    if binding.implementation == "exl3_mul1_mxfp8":
++        from b12x.moe._shared.kernels.exl3_mul1_mxfp8_moe import (
++            Exl3Mul1Mxfp8Buffers,
++            Exl3Mul1Mxfp8Launches,
++            run_exl3_mul1_mxfp8_moe,
++        )
++
++        mx_launches = binding.exl3_mul1_mxfp8_launches
++        mx_buffers = binding.exl3_mul1_mxfp8_buffers
++        if not isinstance(mx_launches, Exl3Mul1Mxfp8Launches):
++            raise TypeError("EXL3 MUL1 MXFP8 binding is missing compiled launches")
++        if not isinstance(mx_buffers, Exl3Mul1Mxfp8Buffers):
++            raise TypeError("EXL3 MUL1 MXFP8 binding is missing scratch buffers")
++        return run_exl3_mul1_mxfp8_moe(
++            a=binding.a,
++            topk_weights=binding.topk_weights,
++            topk_ids=binding.topk_ids,
++            output=_require_binding_field(binding, "output"),
++            launches=mx_launches,
++            buffers=mx_buffers,
++            route_expert_map=binding.route_expert_map,
++        )
+     plan = binding.execution_plan
+     if plan is None or plan.decode_config.csf_inline_scales:
+         return False
+@@ -3933,6 +3978,28 @@ def _binding_supports_split_csf_sfb(
+         return False
+     if binding.implementation != "dynamic":
+         return False
++    if binding.implementation == "exl3_mul1_mxfp8":
++        from b12x.moe._shared.kernels.exl3_mul1_mxfp8_moe import (
++            Exl3Mul1Mxfp8Buffers,
++            Exl3Mul1Mxfp8Launches,
++            run_exl3_mul1_mxfp8_moe,
++        )
++
++        mx_launches = binding.exl3_mul1_mxfp8_launches
++        mx_buffers = binding.exl3_mul1_mxfp8_buffers
++        if not isinstance(mx_launches, Exl3Mul1Mxfp8Launches):
++            raise TypeError("EXL3 MUL1 MXFP8 binding is missing compiled launches")
++        if not isinstance(mx_buffers, Exl3Mul1Mxfp8Buffers):
++            raise TypeError("EXL3 MUL1 MXFP8 binding is missing scratch buffers")
++        return run_exl3_mul1_mxfp8_moe(
++            a=binding.a,
++            topk_weights=binding.topk_weights,
++            topk_ids=binding.topk_ids,
++            output=_require_binding_field(binding, "output"),
++            launches=mx_launches,
++            buffers=mx_buffers,
++            route_expert_map=binding.route_expert_map,
++        )
+     plan = binding.execution_plan
+     if plan is None or plan.decode_config.csf_inline_scales:
+         return False
+@@ -5660,6 +5727,7 @@ def _plan_core_workspace(
+     w4a16_block_size_m: int | None = None,
+     w4a16_prefill_fused_sum: bool | None = None,
+     trellis_bits: int | float = 3,
++    fc2_trellis_bits: int | float | None = None,
+     trellis_tile_config: tuple[int, int, int, int] | None = None,
+     trellis_pair_kinds: frozenset[str] | None = None,
+     trellis_codebook: str | None = None,
+@@ -5747,9 +5815,13 @@ def _plan_core_workspace(
+                 trellis_bits = normalize_trellis_bits(
+                     trellis_bits, allowed=TRELLIS256_BITS
+                 )
++                fc2_trellis_bits = normalize_trellis_bits(
++                    trellis_bits if fc2_trellis_bits is None else fc2_trellis_bits,
++                    allowed=TRELLIS256_BITS,
++                )
+             except ValueError as exc:
+                 raise ValueError(
+-                    f"trellis_bits must be one of {TRELLIS256_BITS}, got {trellis_bits!r}"
++                    f"trellis_bits must be one of {TRELLIS256_BITS}, got {trellis_bits!r}/{fc2_trellis_bits!r}"
+                 ) from exc
+             trellis_tile_config = trellis_tile_config or (
+                 (64, 256, 64, 256)
+@@ -6005,6 +6077,81 @@ def _plan_core_workspace(
+                     route_block_size_m=64 if token_capacity > 32 else 8,
+                     tensor_specs=tensor_specs,
+                 )
++            from b12x.moe._shared.kernels.exl3_mul1_mxfp8_moe import (
++                exl3_mul1_mxfp8_eligible,
++                exl3_mul1_mxfp8_scratch_geometry,
++            )
++
++            routed_capacity_mx = max(int(routed_rows), 1)
++            topk_mx = max(int(num_topk), 1)
++            token_capacity_mx = (routed_capacity_mx + topk_mx - 1) // topk_mx
++            if exl3_mul1_mxfp8_eligible(
++                trellis_codebook=trellis_codebook,
++                trellis_bits=trellis_bits,
++                fc2_trellis_bits=fc2_trellis_bits,
++                intermediate_hadamard=intermediate_hadamard,
++                activation=activation,
++                dtype=dtype,
++                hidden_size=k,
++                intermediate_size=n,
++                weight_E=weight_E,
++                route_E=route_E,
++                apply_router_weight_on_input=apply_router_weight_on_input,
++                collect_activation_amax=collect_activation_amax,
++                raw_routes=raw_routes,
++                max_tokens=token_capacity_mx,
++                device=device,
++            ):
++                max_slots, max_blks, pa_w, as_w, inter_w = exl3_mul1_mxfp8_scratch_geometry(
++                    capacity_tokens=token_capacity_mx,
++                    top_k=topk_mx,
++                    hidden_size=int(k),
++                    intermediate_size=int(n),
++                    num_experts=route_E,
++                )
++                tensor_specs = (
++                    _TensorAllocSpec("packed_a_u32", (pa_w,), torch.uint32),
++                    _TensorAllocSpec("a_scales_u32", (as_w,), torch.uint32),
++                    _TensorAllocSpec("intermediate_u32", (inter_w,), torch.uint32),
++                    _TensorAllocSpec("scatter_f32", (token_capacity_mx, int(k)), torch.float32),
++                    _TensorAllocSpec("packed_route_indices", (max_slots,), torch.int32),
++                    _TensorAllocSpec("block_expert_ids", (max_blks,), torch.int32),
++                    _TensorAllocSpec("packed_route_count", (1,), torch.int32),
++                    _TensorAllocSpec("expert_offsets", (route_E + 1,), torch.int32),
++                    _TensorAllocSpec("expert_counts", (route_E,), torch.int32),
++                    _TensorAllocSpec("full_rotation_output", (token_capacity_mx, int(k)), torch.bfloat16),
++                )
++                return _TPCoreWorkspacePlan(
++                    implementation="exl3_mul1_mxfp8",
++                    quant_mode=quant_mode,
++                    activation=activation,
++                    swiglu_limit=swiglu_limit,
++                    swiglu_clamp_after_silu=swiglu_clamp_after_silu,
++                    swiglu_alpha=swiglu_alpha,
++                    swiglu_beta=swiglu_beta,
++                    state_E=state_E,
++                    weight_E=weight_E,
++                    route_E=route_E,
++                    routed_rows=routed_capacity_mx,
++                    max_rows=max(max_rows, routed_capacity_mx),
++                    k=k,
++                    n=n,
++                    num_topk=num_topk,
++                    device=device,
++                    dtype=dtype,
++                    deterministic_output=False,
++                    full_rotation=True,
++                    projection_mixed_trellis=False,
++                    exl3_roofline=False,
++                    exl3_mul1_mxfp8=True,
++                    trellis_bits=trellis_bits,
++                    fc2_trellis_bits=fc2_trellis_bits,
++                    trellis_tile_config=trellis_tile_config,
++                    trellis_codebook=trellis_codebook,
++                    intermediate_hadamard=False,
++                    route_block_size_m=64,
++                    tensor_specs=tensor_specs,
++                )
+         routed_capacity = max(int(routed_rows), 1)
+         fc1_cols = _activation_w1_rows(activation, int(n))
+         route_slots_capacity = 1
+@@ -6269,7 +6416,7 @@ def _plan_core_workspace(
+                     _TensorAllocSpec("kernel_workspace", (sms * 4 + 2,), torch.int32),
+                 )
+             )
+-            if not intermediate_hadamard:
++            if not intermediate_hadamard and is_gated_moe_activation(activation):
+                 tensor_specs.append(
+                     _TensorAllocSpec(
+                         "rotation_a_up",
+@@ -6299,6 +6446,7 @@ def _plan_core_workspace(
+             deterministic_output=False,
+             full_rotation=full_rotation,
+             trellis_bits=trellis_bits,
++            fc2_trellis_bits=fc2_trellis_bits,
+             trellis_tile_config=trellis_tile_config,
+             trellis_pair_kinds=trellis_pair_kinds,
+             trellis_codebook=trellis_codebook,
+@@ -6891,6 +7039,7 @@ def _materialize_workspace_from_core_arena(
+             kernel_workspace=tensors.get("kernel_workspace"),
+             full_rotation=plan.full_rotation,
+             trellis_bits=plan.trellis_bits,
++            fc2_trellis_bits=plan.fc2_trellis_bits,
+             trellis_tile_config=plan.trellis_tile_config,
+             trellis_pair_kinds=plan.trellis_pair_kinds,
+             trellis_codebook=plan.trellis_codebook,
+@@ -7015,6 +7164,7 @@ def _alloc_workspace(
+     w4a8_repacked: bool = False,
+     source_format: str = "modelopt_nvfp4",
+     trellis_bits: int | float | None = None,
++    fc2_trellis_bits: int | float | None = None,
+     trellis_codebook: str | None = None,
+     trellis_tile_config: tuple[int, int, int, int] | None = None,
+     pool: TPMoEWorkspacePool | None = None,
+@@ -7054,6 +7204,7 @@ def _alloc_workspace(
+         prequantized_input=prequantized_input,
+         w4a8_repacked=w4a8_repacked,
+         trellis_bits=trellis_bits if trellis_bits is not None else 3,
++        fc2_trellis_bits=fc2_trellis_bits,
+         trellis_codebook=trellis_codebook,
+         trellis_tile_config=trellis_tile_config,
+     )
+@@ -9531,6 +9682,7 @@ def plan_b12x_fp4_moe_weights(
+     w13_layout: str = "w13",
+     w4a16_layout: PreparedWeightLayout | str | None = None,
+     trellis_bits: int | float | None = None,
++    fc2_trellis_bits: int | float | None = None,
+     trellis_tile_config: tuple[int, int, int, int] | None = None,
+     intermediate_hadamard: bool | None = None,
+     trellis_codebook: str | None = None,
+@@ -9565,6 +9717,7 @@ def plan_b12x_fp4_moe_weights(
+         intermediate_size=intermediate_size,
+         w4a16_layout=w4a16_layout,
+         trellis_bits=trellis_bits,
++        fc2_trellis_bits=fc2_trellis_bits,
+         trellis_tile_config=trellis_tile_config,
+         intermediate_hadamard=intermediate_hadamard,
+         trellis_codebook=trellis_codebook,
+@@ -11200,6 +11353,7 @@ def plan_tp_moe_execution(
+         reserve_sms=reserve_sms,
+         skip_zero_scatter=bool(skip_zero_scatter),
+         trellis_bits=weight_plan.trellis_bits,
++        fc2_trellis_bits=weight_plan.fc2_trellis_bits,
+         trellis_codebook=_derive_trellis_codebook(
+             weight_plan.source_format, weight_plan.trellis_codebook
+         ),
+@@ -11419,6 +11573,7 @@ def _workspace_pool_key(
+     dtype: torch.dtype,
+     source_format: str = "modelopt_nvfp4",
+     trellis_bits: int | float | None = None,
++    fc2_trellis_bits: int | float | None = None,
+     trellis_codebook: str | None = None,
+     trellis_tile_config: tuple[int, int, int, int] | None = None,
+     fp32_atomic_output: bool = False,
+@@ -11446,6 +11601,13 @@ def _workspace_pool_key(
+         (normalize_trellis_bits(trellis_bits) if trellis_bits is not None else 0)
+         if implementation == "w4a16"
+         else 0,
++        (
++            normalize_trellis_bits(fc2_trellis_bits)
++            if fc2_trellis_bits is not None
++            else (normalize_trellis_bits(trellis_bits) if trellis_bits is not None else 0)
++        )
++        if implementation == "w4a16"
++        else 0,
+         (trellis_codebook or "") if implementation == "w4a16" else "",
+         trellis_tile_config if implementation == "w4a16" else None,
+         bool(fp32_atomic_output),
+@@ -11739,6 +11901,7 @@ def _resolve_workspace(
+         activation=plan.activation,
+         source_format=plan.spec.source_format,
+         trellis_bits=plan.trellis_bits,
++        fc2_trellis_bits=plan.fc2_trellis_bits,
+         trellis_codebook=plan.trellis_codebook,
+         trellis_tile_config=plan.trellis_tile_config,
+         fp32_atomic_output=_m1_fp32_atomic_eligible(
+@@ -11803,6 +11966,7 @@ def _resolve_workspace(
+             w4a8_repacked=w4a8_repacked,
+             source_format=plan.spec.source_format,
+             trellis_bits=plan.trellis_bits,
++            fc2_trellis_bits=plan.fc2_trellis_bits,
+             trellis_codebook=plan.trellis_codebook,
+             trellis_tile_config=plan.trellis_tile_config,
+             pool=workspace,
+@@ -11945,6 +12109,7 @@ def _resolve_workspace(
+             w4a8_repacked=w4a8_repacked,
+             source_format=plan.spec.source_format,
+             trellis_bits=plan.trellis_bits,
++            fc2_trellis_bits=plan.fc2_trellis_bits,
+             trellis_codebook=plan.trellis_codebook,
+             trellis_tile_config=plan.trellis_tile_config,
+             pool=workspace,
+@@ -12115,6 +12280,7 @@ def plan_tp_moe_arena_layout(
+             w4a16_block_size_m=w4a16_block_size_m,
+             w4a16_prefill_fused_sum=w4a16_prefill_fused_sum,
+             trellis_bits=weight_plan.trellis_bits or 3,
++            fc2_trellis_bits=weight_plan.fc2_trellis_bits,
+             trellis_tile_config=weight_plan.trellis_tile_config,
+             trellis_pair_kinds=weight_plan.trellis_pair_kinds,
+             trellis_codebook=_derive_trellis_codebook(
+@@ -12229,6 +12395,7 @@ def _plan_full_rotation_w4a16_launches(
+         not core_plan.full_rotation
+         or core_plan.projection_mixed_trellis
+         or core_plan.exl3_roofline
++        or core_plan.exl3_mul1_mxfp8
+     ):
+         return (), ()
+     if caps.quant_mode != "w4a16":
+@@ -12270,7 +12437,11 @@ def _plan_full_rotation_w4a16_launches(
+             "weight_layout='trellis_t256' and scale_format='e4m3_k32'; "
+             f"got weight_layout={weight_layout!r}, scale_format={scale_format!r}"
+         )
+-    w13_layout = "trellis_t256_proj"
++    w13_layout = (
++        "trellis_t256_proj"
++        if is_gated_moe_activation(core_plan.activation)
++        else "packed"
++    )
+     _, _, capacity_m_blocks = route_pack_capacity(
+         capacity_tokens * core_plan.num_topk,
+         block_size_m,
+@@ -12323,10 +12494,12 @@ def _plan_full_rotation_w4a16_launches(
+                 swiglu_clamp_after_silu=core_plan.swiglu_clamp_after_silu,
+                 swiglu_alpha=core_plan.swiglu_alpha,
+                 swiglu_beta=core_plan.swiglu_beta,
++                relu2_clamp_scale=core_plan.relu2_clamp_scale,
+                 weight_layout=weight_layout,
+                 scale_format=scale_format,
+                 w13_layout=w13_layout,
+                 trellis_bits=core_plan.trellis_bits,
++                fc2_trellis_bits=core_plan.fc2_trellis_bits,
+                 trellis_codebook=core_plan.trellis_codebook or LUT_E4M3,
+                 trellis_decode_table=caps.trellis_decode_table,
+                 skip_empty_m_blocks=caps.w4a16_skip_empty_m_blocks,
+@@ -12930,6 +13103,126 @@ def _bind_exl3_roofline_from_views(
+     )
+ 
+ 
++def _plan_exl3_mul1_mxfp8_launches(
++    *,
++    caps: TPMoEScratchCaps,
++    core_plan: _TPCoreWorkspacePlan,
++    capacity_tokens: int,
++):
++    if not core_plan.exl3_mul1_mxfp8 or core_plan.device.type != "cuda":
++        return None
++    if not torch.cuda.is_available():
++        raise RuntimeError("CUDA must be available before planning EXL3 MUL1 MXFP8 MoE")
++    if torch.cuda.is_current_stream_capturing():
++        raise RuntimeError("EXL3 MUL1 MXFP8 launch planning cannot run during capture")
++
++    from b12x.moe._shared.kernels.exl3_mul1_mxfp8_moe import (
++        compile_exl3_mul1_mxfp8_launches,
++    )
++
++    fc2_b = (
++        core_plan.trellis_bits
++        if core_plan.fc2_trellis_bits is None
++        else core_plan.fc2_trellis_bits
++    )
++    clamp_scale = (
++        16.0
++        if core_plan.swiglu_limit is None
++        else float(core_plan.swiglu_limit)
++    )
++    return compile_exl3_mul1_mxfp8_launches(
++        capacity_tokens=max(int(capacity_tokens), 1),
++        hidden_size=core_plan.k,
++        intermediate_size=core_plan.n,
++        num_experts=core_plan.weight_E,
++        top_k=core_plan.num_topk,
++        fc1_bits=core_plan.trellis_bits,
++        fc2_bits=int(fc2_b),
++        activation=core_plan.activation,
++        relu2_clamp_scale=clamp_scale,
++        device=core_plan.device,
++    )
++
++
++def _bind_exl3_mul1_mxfp8_from_views(
++    *,
++    scratch_plan: TPMoEScratchPlan,
++    tensors: Mapping[str, torch.Tensor],
++    a: torch.Tensor,
++    experts: B12XFP4ExpertWeights,
++    topk_weights: torch.Tensor,
++    topk_ids: torch.Tensor,
++    output: torch.Tensor | None,
++    input_scales_static: bool,
++    fast_math: bool | None,
++    activation_amax: torch.Tensor | None,
++    layer_idx: int | None,
++    route_expert_map: torch.Tensor | None,
++    output_expert_map: torch.Tensor | None,
++) -> TPMoEFP4Binding:
++    from b12x.moe._shared.kernels.exl3_mul1_mxfp8_moe import (
++        Exl3Mul1Mxfp8Buffers,
++        Exl3Mul1Mxfp8Launches,
++    )
++
++    core_plan = scratch_plan._core_workspace_plan
++    if not core_plan.exl3_mul1_mxfp8:
++        raise TypeError("scratch plan is not EXL3 MUL1 MXFP8")
++    m = int(a.shape[0])
++    capacity_tokens = core_plan.routed_rows // core_plan.num_topk
++    if m <= 0 or m > capacity_tokens:
++        raise ValueError(f"input rows must be in [1,{capacity_tokens}], got {m}")
++    prepared = experts.representation_for("w4a16")
++    launches = scratch_plan._exl3_mul1_mxfp8_launches
++    if not isinstance(launches, Exl3Mul1Mxfp8Launches):
++        raise RuntimeError("EXL3 MUL1 MXFP8 launches were not compiled")
++    output_tensor = tensors["full_rotation_output"][:m] if output is None else output[:m]
++    buffers = Exl3Mul1Mxfp8Buffers(
++        packed_a_u32=tensors["packed_a_u32"],
++        a_scales_u32=tensors["a_scales_u32"],
++        intermediate_u32=tensors["intermediate_u32"],
++        scatter_f32=tensors["scatter_f32"],
++        packed_route_indices=tensors["packed_route_indices"],
++        block_expert_ids=tensors["block_expert_ids"],
++        packed_route_count=tensors["packed_route_count"],
++        expert_offsets=tensors["expert_offsets"],
++        expert_counts=tensors["expert_counts"],
++        w1_u32=prepared.w13.view(torch.uint32).reshape(-1),
++        w2_u32=prepared.w2.view(torch.uint32).reshape(-1),
++        gate_suh=prepared.gate_suh.contiguous(),
++        inter_rot=prepared.intermediate_rotations.reshape(-1).contiguous(),
++        down_svh=prepared.down_svh.contiguous(),
++        max_slots=int(tensors["packed_route_indices"].numel()),
++    )
++    return TPMoEFP4Binding(
++        a=a,
++        experts=experts,
++        topk_weights=topk_weights,
++        topk_ids=topk_ids,
++        implementation="exl3_mul1_mxfp8",
++        state_E=core_plan.state_E,
++        weight_E=core_plan.weight_E,
++        max_rows=core_plan.max_rows,
++        k=core_plan.k,
++        n=core_plan.n,
++        num_topk=core_plan.num_topk,
++        device=core_plan.device,
++        dtype=core_plan.dtype,
++        execution_plan=scratch_plan.launch_plan,
++        output=output_tensor,
++        input_scales_static=bool(input_scales_static),
++        fast_math=True,
++        quant_mode="w4a16",
++        decode_config=scratch_plan.caps.decode_config,
++        routed_rows_capacity=core_plan.routed_rows,
++        layer_idx=layer_idx,
++        route_block_size_m=64,
++        route_expert_map=route_expert_map,
++        exl3_mul1_mxfp8_launches=launches,
++        exl3_mul1_mxfp8_buffers=buffers,
++    )
++
++
+ def _resolve_trellis_route_block_size(caps: TPMoEScratchCaps) -> int | None:
+     """Resolve the one route geometry shared by trellis sizing and binding."""
+     if caps.w4a16_block_size_m is not None:
+@@ -12989,8 +13282,13 @@ def _resolve_trellis_route_block_size(caps: TPMoEScratchCaps) -> int | None:
+                 max_shared_mem=budget,
+                 scale_format="e4m3_k32",
+                 weight_layout="trellis_t256",
+-                weight_bits=trellis_planner_weight_bits(
+-                    caps.weight_plan.trellis_bits or 3
++                weight_bits=max(
++                    trellis_planner_weight_bits(caps.weight_plan.trellis_bits or 3),
++                    trellis_planner_weight_bits(
++                        caps.weight_plan.fc2_trellis_bits
++                        or caps.weight_plan.trellis_bits
++                        or 3
++                    ),
+                 ),
+             )
+             for (n, k), (tk, tn) in zip(dimensions, (tile[:2], tile[2:]))
+@@ -13106,6 +13404,7 @@ def plan_tp_moe_scratch(
+         w4a16_block_size_m=resolved_block_size_m,
+         w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
+         trellis_bits=caps.weight_plan.trellis_bits or 3,
++        fc2_trellis_bits=caps.weight_plan.fc2_trellis_bits,
+         trellis_tile_config=caps.weight_plan.trellis_tile_config,
+         trellis_pair_kinds=caps.weight_plan.trellis_pair_kinds,
+         trellis_codebook=_derive_trellis_codebook(
+@@ -13145,17 +13444,24 @@ def plan_tp_moe_scratch(
+             core_plan=core_workspace_plan,
+             capacity_tokens=capacity_tokens,
+         )
++        exl3_mul1_mxfp8_launches = _plan_exl3_mul1_mxfp8_launches(
++            caps=caps,
++            core_plan=core_workspace_plan,
++            capacity_tokens=capacity_tokens,
++        )
+     else:
+         fused_launches = ()
+         topk_sum_launches = ()
+         mixed_trellis_launches = ()
+         exl3_roofline_launches = None
++        exl3_mul1_mxfp8_launches = None
+     route_pack_launches = None
+     if (
+         prewarm_launches
+         and core_workspace_plan.full_rotation
+         and not core_workspace_plan.projection_mixed_trellis
+         and not core_workspace_plan.exl3_roofline
++        and not core_workspace_plan.exl3_mul1_mxfp8
+         and core_workspace_plan.device.type == "cuda"
+     ):
+         from b12x.moe._shared.kernels.w4a16.route_pack import (
+@@ -13191,6 +13497,7 @@ def plan_tp_moe_scratch(
+         _prewarmed_topk_sum_launches=topk_sum_launches,
+         _mixed_trellis_launches=mixed_trellis_launches,
+         _exl3_roofline_launches=exl3_roofline_launches,
++        _exl3_mul1_mxfp8_launches=exl3_mul1_mxfp8_launches,
+         _prewarmed_route_pack_launches=route_pack_launches,
+     )
+ 
+@@ -13232,7 +13539,11 @@ def _prewarm_w4a16_planned_launches(
+     weight_layout = _normalize_w4a16_weight_layout(weight_layout)
+     full_rotation = bool(workspace.full_rotation)
+     if full_rotation:
+-        w13_layout = "trellis_t256_proj"
++        w13_layout = (
++            "trellis_t256_proj"
++            if is_gated_moe_activation(workspace.activation)
++            else "packed"
++        )
+     else:
+         w13_layout = _normalize_w13_layout(w13_layout)
+     collect_activation_amax = bool(collect_activation_amax)
+@@ -13344,12 +13655,14 @@ def _prewarm_w4a16_planned_launches(
+                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                     swiglu_alpha=swiglu_alpha,
+                     swiglu_beta=swiglu_beta,
++                    relu2_clamp_scale=workspace.relu2_clamp_scale,
+                     weight_layout=weight_layout,
+                     scale_format=scale_format,
+                     w13_layout=w13_layout,
+                     prefill_fused_sum_fp32=build_prefill_fused_sum,
+                     collect_activation_amax=collect_activation_amax,
+                     trellis_bits=workspace.trellis_bits,
++                    fc2_trellis_bits=workspace.fc2_trellis_bits,
+                     trellis_codebook=workspace.trellis_codebook or LUT_E4M3,
+                     fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
+                     fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
+@@ -13550,11 +13863,13 @@ def _prewarm_w4a16_planned_launches(
+                         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                         swiglu_alpha=swiglu_alpha,
+                         swiglu_beta=swiglu_beta,
++                        relu2_clamp_scale=workspace.relu2_clamp_scale,
+                         weight_layout=weight_layout,
+                         scale_format=scale_format,
+                         w13_layout=w13_layout,
+                         collect_activation_amax=False,
+                         trellis_bits=workspace.trellis_bits,
++                        fc2_trellis_bits=workspace.fc2_trellis_bits,
+                         trellis_codebook=workspace.trellis_codebook or LUT_E4M3,
+                         fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
+                         fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
+@@ -13832,6 +14147,7 @@ def materialize_tp_moe_arena_workspaces(
+             dtype=plan.dtype,
+             source_format=plan.spec.source_format,
+             trellis_bits=plan.trellis_bits,
++            fc2_trellis_bits=plan.fc2_trellis_bits,
+             trellis_codebook=plan.trellis_codebook,
+             trellis_tile_config=plan.trellis_tile_config,
+             fp32_atomic_output=_m1_fp32_atomic_eligible(
+@@ -19417,6 +19733,28 @@ def b12x_moe_fp4(
+             buffers=exl3_buffers,
+             route_expert_map=binding.route_expert_map,
+         )
++    if binding.implementation == "exl3_mul1_mxfp8":
++        from b12x.moe._shared.kernels.exl3_mul1_mxfp8_moe import (
++            Exl3Mul1Mxfp8Buffers,
++            Exl3Mul1Mxfp8Launches,
++            run_exl3_mul1_mxfp8_moe,
++        )
++
++        mx_launches = binding.exl3_mul1_mxfp8_launches
++        mx_buffers = binding.exl3_mul1_mxfp8_buffers
++        if not isinstance(mx_launches, Exl3Mul1Mxfp8Launches):
++            raise TypeError("EXL3 MUL1 MXFP8 binding is missing compiled launches")
++        if not isinstance(mx_buffers, Exl3Mul1Mxfp8Buffers):
++            raise TypeError("EXL3 MUL1 MXFP8 binding is missing scratch buffers")
++        return run_exl3_mul1_mxfp8_moe(
++            a=binding.a,
++            topk_weights=binding.topk_weights,
++            topk_ids=binding.topk_ids,
++            output=_require_binding_field(binding, "output"),
++            launches=mx_launches,
++            buffers=mx_buffers,
++            route_expert_map=binding.route_expert_map,
++        )
+     plan = binding.execution_plan
+     if plan is None:
+         raise RuntimeError(
+@@ -19811,10 +20149,14 @@ def b12x_moe_fp4(
+         expert_offsets = _require_binding_field(binding, "expert_offsets")
+         if full_rotation:
+             # Persistent weights retain only a zero-copy placeholder. The live
+-            # barrier/counter storage is part of the caller-owned scratch plan.
++            # barrier/counter storage is part of the caller-owned scratch plan
++            # and may be overwritten by other operators sharing the ScratchArena,
++            # so zero it in-stream (CUDA-graph-capturable cudaMemsetAsync) before launch.
++            kw = _require_binding_field(binding, "kernel_workspace")
++            kw.zero_()
+             prepared = replace(
+                 prepared,
+-                workspace=_require_binding_field(binding, "kernel_workspace"),
++                workspace=kw,
+             )
+         fused_launch = binding.fused_launch
+         topk_sum_launch = binding.topk_sum_launch
+@@ -19885,6 +20227,7 @@ def b12x_moe_fp4(
+             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+             swiglu_alpha=swiglu_alpha,
+             swiglu_beta=swiglu_beta,
++            relu2_clamp_scale=plan.relu2_clamp_scale,
+             fused_launch=fused_launch,
+             topk_sum_launch=topk_sum_launch,
+             route_pack_launches=binding.route_pack_launches,
+@@ -19904,7 +20247,7 @@ def b12x_moe_fp4(
+             ),
+             rotation_a_up=(
+                 _require_binding_field(binding, "rotation_a_up")
+-                if full_rotation
++                if (full_rotation and is_gated_moe_activation(activation))
+                 else None
+             ),
+             route_mode=(
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/_preparation.py b/flashinfer/experimental/b12x/moe/fused_moe/_preparation.py
+index 4b120046..1f2116f7 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_preparation.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_preparation.py
+@@ -170,6 +170,9 @@ def _control_snapshot(
+         _FP32_TOPK_WEIGHTS,
+         _w4a16_small_m_occupancy,
+     )
++    from b12x.moe._shared.kernels.exl3_mul1_mxfp8_moe import (
++        exl3_mul1_mxfp8_prefill_min_m,
++    )
+     from b12x.moe._shared.kernels.exl3_roofline_launch import (
+         exl3_roofline_enabled,
+         exl3_roofline_prefill_mode,
+@@ -198,6 +201,7 @@ def _control_snapshot(
+     return FrozenMapping(
+         {
+             "exl3_roofline": roofline_on,
++            "exl3_mul1_mxfp8_min_m": exl3_mul1_mxfp8_prefill_min_m(),
+             "exl3_prefill_mode": exl3_roofline_prefill_mode()
+             if roofline_on
+             else "w2a16",
+@@ -340,6 +344,7 @@ def _query(
+         reserve_sms=capacity.reserve_sms,
+         skip_zero_scatter=capacity.skip_zero_scatter,
+         trellis_bits=plan.trellis_bits,
++        fc2_trellis_bits=plan.fc2_trellis_bits,
+         trellis_tile_config=plan.trellis_tile_config,
+         intermediate_hadamard=bool(plan.intermediate_hadamard),
+         trellis_codebook=plan.trellis_codebook,
+@@ -384,6 +389,7 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
+         "w13_layout": plan.w13_layout,
+         "w4a16_layout": (None if w4a16_layout is None else w4a16_layout.value),
+         "trellis_bits": plan.trellis_bits,
++        "fc2_trellis_bits": plan.fc2_trellis_bits,
+         "trellis_tile_config": plan.trellis_tile_config,
+         "intermediate_hadamard": plan.intermediate_hadamard,
+         "trellis_codebook": plan.trellis_codebook,
+@@ -1543,6 +1549,8 @@ def _program_carriers(
+     launches.extend(item[-1] for item in scratch._mixed_trellis_launches)
+     if getattr(scratch, "_exl3_roofline_launches", None) is not None:
+         launches.extend(scratch._exl3_roofline_launches.carriers())
++    if getattr(scratch, "_exl3_mul1_mxfp8_launches", None) is not None:
++        launches.extend(scratch._exl3_mul1_mxfp8_launches.carriers())
+     if scratch._prewarmed_route_pack_launches is not None:
+         launches.extend(scratch._prewarmed_route_pack_launches.carriers())
+     plan = scratch.launch_plan
+@@ -1848,6 +1856,7 @@ class _FusedMoePrograms:
+     # own plan rather than to the grouped scratch. Preparation loads them so
+     # the arm's first launch may be inside a capture.
+     trellismx: tuple = ()
++    exl3_mul1_mxfp8_launches: object | None = None
+ 
+ 
+ @program_cache(scope="preparation")
+@@ -2221,6 +2230,7 @@ def compile_fused_moe(
+             nvfp4_tc,
+             launchers,
+             trellismx=trellismx,
++            exl3_mul1_mxfp8_launches=scratch._exl3_mul1_mxfp8_launches,
+         ),
+         *launchers,
+         compact,
+@@ -3454,6 +3464,7 @@ def plan(
+                 _prewarmed_topk_sum_launches=programs.topk_sum_launches,
+                 _mixed_trellis_launches=programs.mixed_trellis_launches,
+                 _exl3_roofline_launches=programs.exl3_roofline_launches,
++                _exl3_mul1_mxfp8_launches=programs.exl3_mul1_mxfp8_launches,
+                 _prewarmed_route_pack_launches=programs.route_pack_launches,
+             )
+             launchers = list(programs.launchers)
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py b/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py
+index 256a43a6..c7a550e6 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py
+@@ -76,6 +76,7 @@ class MoeDecodeQuery:
+     reserve_sms: int = 0
+     skip_zero_scatter: bool = False
+     trellis_bits: int | float | None = None
++    fc2_trellis_bits: int | float | None = None
+     trellis_tile_config: tuple[int, int, int, int] | None = None
+     intermediate_hadamard: bool = False
+     trellis_codebook: str | None = None
+@@ -136,6 +137,12 @@ class MoeDecodeQuery:
+                 if type(self.trellis_bits) is int
+                 else float(self.trellis_bits)
+             )
++        if self.fc2_trellis_bits is not None and self.fc2_trellis_bits != self.trellis_bits:
++            d["fc2_trellis_bits"] = (
++                int(self.fc2_trellis_bits)
++                if type(self.fc2_trellis_bits) is int
++                else float(self.fc2_trellis_bits)
++            )
+         if self.trellis_tile_config is not None:
+             d["trellis_tile_config"] = tuple(int(v) for v in self.trellis_tile_config)
+         if self.intermediate_hadamard:
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/planning.py b/flashinfer/experimental/b12x/moe/fused_moe/planning.py
+index 82078fe4..eb3e2ced 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/planning.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/planning.py
+@@ -568,6 +568,7 @@ def plan_weights(
+             raise ValueError("rotation_dtype requires a uniform full-rotation path")
+         recipe = "w4a8_mx" if trellismx else "w4a16"
+         bits = source.uniform_bits or 3
++        fc2_bits = source.fc2_uniform_bits if source.fc2_uniform_bits is not None else bits
+         # Match the native K2 intermediate-Hadamard and projection-tiered
+         # geometries; container identity does not select an execution policy.
+         # TrellisMX runs the dynamic W4A8 kernel, whose tile shape is planned
+@@ -596,6 +597,7 @@ def plan_weights(
+             w13_layout="w13" if trellismx else "w31",
+             w4a16_layout=None if trellismx else "trellis_native",
+             trellis_bits=bits,
++            fc2_trellis_bits=fc2_bits,
+             trellis_tile_config=tile_config,
+             intermediate_hadamard=expert.kind == "intermediate_hadamard",
+             trellis_codebook=config.codebook.value,
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/source.py b/flashinfer/experimental/b12x/moe/fused_moe/source.py
+index 974debe3..d682e604 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/source.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/source.py
+@@ -128,6 +128,7 @@ class TrellisSource:
+ 
+     config: TrellisConfig
+     uniform_bits: int | float | None = None
++    fc2_uniform_bits: int | float | None = None
+     extent: TrellisExtent | None = None
+     source_format: str = "b12x_trellis"
+ 
+@@ -163,6 +164,22 @@ class TrellisSource:
+             validate_codebook_bits(self.config.codebook.value, self.uniform_bits)
+             if self.config.codebook.value == "mcg" and self.uniform_bits < 3:
+                 raise ValueError("MCG trellis execution requires at least K3")
++        if self.fc2_uniform_bits is not None:
++            if self.uniform_bits is None:
++                raise ValueError("fc2_uniform_bits requires uniform_bits")
++            if not is_canonical_trellis_bits(self.fc2_uniform_bits):
++                raise ValueError(
++                    f"fc2_uniform_bits must be one of {TRELLIS256_BITS}, "
++                    f"got {self.fc2_uniform_bits!r}"
++                )
++            validate_codebook_bits(self.config.codebook.value, self.fc2_uniform_bits)
++            if (
++                self.fc2_uniform_bits != self.uniform_bits
++                and self.config.codebook.value != "mul1"
++            ):
++                raise ValueError(
++                    "asymmetric fc2_uniform_bits is supported only for mul1"
++                )
+         if self.extent is not None and not isinstance(self.extent, TrellisExtent):
+             raise TypeError("TrellisSource.extent must be a TrellisExtent or None")
+ 
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/trellis.py b/flashinfer/experimental/b12x/moe/fused_moe/trellis.py
+index 234b5665..ae57d020 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/trellis.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/trellis.py
+@@ -11,6 +11,7 @@ if TYPE_CHECKING:
+     from b12x.moe._shared.kernels.w4a16.mixed_trellis import MixedTrellisRotations
+     from b12x.moe._shared.kernels.w4a16.prepare import PreparedW4A16MoeWeights
+ 
++from .._shared.kernels.activations import is_gated_moe_activation
+ from .._shared.trellis_codebooks import (
+     decode_trellis_rate_nibble,
+     is_half_bit_trellis,
+@@ -196,19 +197,21 @@ def _effective_intermediate_scales(
+     num_experts: int,
+     intermediate_size: int,
+     device: torch.device,
++    is_gated: bool = True,
+ ) -> torch.Tensor:
+     _validate_factor_presence(factors, declaration, name="intermediate_scales")
+     vectors = _selected_scale_tensor(
+         factors.vectors, name="intermediate_scales.vectors", device=device
+     )
++    n_proj = 3 if is_gated else 2
+     if _expert_axis(declaration.vectors):
+-        expected = (num_experts, 3, intermediate_size)
++        expected = (num_experts, n_proj, intermediate_size)
+         if tuple(vectors.shape) != expected:
+             raise ValueError(
+                 f"per-expert intermediate scale vectors must be fp16 {expected}"
+             )
+     else:
+-        expected = (3, intermediate_size)
++        expected = (n_proj, intermediate_size)
+         if tuple(vectors.shape) != expected:
+             raise ValueError(
+                 f"selected intermediate scale vectors must be fp16 {expected}"
+@@ -223,17 +226,19 @@ def _effective_intermediate_scales(
+         if _expert_axis(declaration.gains):
+             if tuple(gains.shape) == (num_experts,):
+                 gains = gains.reshape(num_experts, 1)
+-            elif tuple(gains.shape) != (num_experts, 3):
++            elif tuple(gains.shape) != (num_experts, n_proj):
+                 raise ValueError(
+-                    "per-expert intermediate gains must be fp16 [E] or [E,3]"
++                    f"per-expert intermediate gains must be fp16 [E] or [E,{n_proj}]"
+                 )
+         else:
+             if gains.ndim == 0 or tuple(gains.shape) == (1,):
+                 gains = gains.reshape(1, 1)
+-            elif tuple(gains.shape) == (3,):
+-                gains = gains.reshape(1, 3)
++            elif tuple(gains.shape) == (n_proj,):
++                gains = gains.reshape(1, n_proj)
+             else:
+-                raise ValueError("selected intermediate gains must be fp16 [1] or [3]")
++                raise ValueError(
++                    f"selected intermediate gains must be fp16 [1] or [{n_proj}]"
++                )
+         vectors = vectors * gains.unsqueeze(-1)
+     return vectors.expand(num_experts, -1, -1).contiguous()
+ 
+@@ -308,8 +313,29 @@ def _symmetric_bits(
+     rates: torch.Tensor,
+     *,
+     uniform_bits: int | float | None = None,
++    fc2_uniform_bits: int | float | None = None,
+ ) -> torch.Tensor:
+     host = rates.detach().cpu().to(torch.int64)
++    if (
++        uniform_bits is not None
++        and fc2_uniform_bits is not None
++        and normalize_trellis_bits(fc2_uniform_bits) != normalize_trellis_bits(uniform_bits)
++    ):
++        fc1_b = normalize_trellis_bits(uniform_bits)
++        fc2_b = normalize_trellis_bits(fc2_uniform_bits)
++        if config.codebook is not TrellisCodebook.MUL1:
++            raise ValueError(
++                f"asymmetric fused MoE rates ({fc1_b}, {fc2_b}) require mul1, got {config.codebook.value!r}"
++            )
++        expected_byte = (trellis_half_bits(fc1_b) << 4) | trellis_half_bits(fc2_b)
++        if not torch.equal(host, torch.full_like(host, expected_byte)):
++            raise ValueError(
++                f"asymmetric mul1 rate byte mismatch: expected 0x{expected_byte:02x}"
++            )
++        out = torch.empty(host.shape, dtype=torch.float64)
++        out[..., :2] = float(fc1_b)
++        out[..., 2:] = float(fc2_b)
++        return out
+     low = host & 0x0F
+     high = host >> 4
+     if not torch.equal(low, high):
+@@ -462,10 +488,13 @@ def _uniform_prepared(
+     workspace: torch.Tensor | None = None,
+     allocate=None,
+ ) -> PreparedW4A16MoeWeights:
+-    unique = sorted(set(bits.reshape(-1).tolist()))
+-    if len(unique) != 1:
+-        raise ValueError("uniform trellis preparation requires one K value")
+-    bit = normalize_trellis_bits(unique[0])
++    is_gated = is_gated_moe_activation(activation)
++    fc1_unique = sorted(set(bits[:, :2].reshape(-1).tolist()))
++    fc2_unique = sorted(set(bits[:, 2:].reshape(-1).tolist()))
++    if len(fc1_unique) != 1 or len(fc2_unique) != 1:
++        raise ValueError("uniform trellis preparation requires one FC1 K and one FC2 K value")
++    bit = normalize_trellis_bits(fc1_unique[0])
++    fc2_bit = normalize_trellis_bits(fc2_unique[0])
+     from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
+ 
+     if allocate is not None:
+@@ -475,7 +504,7 @@ def _uniform_prepared(
+         ).copy_(gate_suh)
+         up_suh = (
+             gate_suh
+-            if shared_suh
++            if (shared_suh or not is_gated)
+             else allocate(up_suh.shape, dtype=up_suh.dtype, device=up_suh.device).copy_(
+                 up_suh
+             )
+@@ -483,15 +512,54 @@ def _uniform_prepared(
+         down_svh = allocate(
+             down_svh.shape, dtype=down_svh.dtype, device=down_svh.device
+         ).copy_(down_svh)
+-    w13, down = assemble_uniform_slots(
+-        weights.codes,
+-        num_experts=num_experts,
+-        hidden_size=hidden_size,
+-        bits=bit,
+-        device=gate_suh.device,
+-        staging=staging,
+-        allocate=allocate,
+-    )
++    if weights.preassembled_w13 is not None and weights.preassembled_w2 is not None:
++        w13 = weights.preassembled_w13
++        down = weights.preassembled_w2
++        expected_w13 = (
++            (2, num_experts, hidden_size // 16, intermediate_size // 16, trellis_tile_i16(bit))
++            if is_gated
++            else (num_experts, hidden_size // 16, intermediate_size // 16, trellis_tile_i16(bit))
++        )
++        expected_w2 = (
++            num_experts,
++            intermediate_size // 16,
++            hidden_size // 16,
++            trellis_tile_i16(fc2_bit),
++        )
++        if (
++            w13.dtype != torch.int16
++            or w13.device != gate_suh.device
++            or not w13.is_contiguous()
++            or tuple(w13.shape) != expected_w13
++        ):
++            raise ValueError(
++                f"preassembled_w13 must be contiguous int16{expected_w13} on {gate_suh.device}; "
++                f"got {w13.dtype}{tuple(w13.shape)} on {w13.device}"
++            )
++        if (
++            down.dtype != torch.int16
++            or down.device != gate_suh.device
++            or not down.is_contiguous()
++            or tuple(down.shape) != expected_w2
++        ):
++            raise ValueError(
++                f"preassembled_w2 must be contiguous int16{expected_w2} on {gate_suh.device}; "
++                f"got {down.dtype}{tuple(down.shape)} on {down.device}"
++            )
++    else:
++        if fc2_bit != bit or not is_gated:
++            raise ValueError(
++                "asymmetric or non-gated trellis weights require preassembled_w13 and preassembled_w2"
++            )
++        w13, down = assemble_uniform_slots(
++            weights.codes,
++            num_experts=num_experts,
++            hidden_size=hidden_size,
++            bits=bit,
++            device=gate_suh.device,
++            staging=staging,
++            allocate=allocate,
++        )
+     inter_flat = intermediate.reshape(num_experts, -1)
+     if config.transform.expert.kind == "none" and allocate is not None:
+         inter_flat = allocate(
+@@ -507,11 +575,12 @@ def _uniform_prepared(
+         fc1_tile_n=tile_config[1],
+         fc2_tile_n=tile_config[3],
+         params_dtype=params_dtype,
+-        w13_layout="trellis_t256_proj",
++        w13_layout="trellis_t256_proj" if is_gated else "packed",
+         trellis_bits=bit,
++        fc2_trellis_bits=fc2_bit,
+         codebook=config.codebook.value,
+         gate_suh=gate_suh,
+-        up_suh=up_suh,
++        up_suh=up_suh if is_gated else None,
+         intermediate_rotations=inter_flat,
+         down_svh=down_svh,
+         tile_config=tile_config,
+@@ -858,12 +927,16 @@ def prepare_trellis_weights(
+         raise ValueError("CPU trellis payloads require an explicit CUDA destination")
+     if device.index is None:
+         device = torch.device("cuda", torch.cuda.current_device())
+-    if codes.device.type != "cpu" and codes.device != device:
+-        raise ValueError(
+-            "trellis codes must reside on CPU or the destination CUDA device"
+-        )
+-    if codes.ndim != 2 or codes.stride(1) != 1:
+-        raise ValueError("codes must have contiguous uint8 logical rows")
++    has_preassembled = (
++        weights.preassembled_w13 is not None and weights.preassembled_w2 is not None
++    )
++    if not has_preassembled:
++        if codes.device.type != "cpu" and codes.device != device:
++            raise ValueError(
++                "trellis codes must reside on CPU or the destination CUDA device"
++            )
++        if codes.ndim != 2 or codes.stride(1) != 1:
++            raise ValueError("codes must have contiguous uint8 logical rows")
+     uniform = (
+         source.uniform_bits is not None or config.codebook is not TrellisCodebook.MCG
+     )
+@@ -883,7 +956,7 @@ def prepare_trellis_weights(
+         raise ValueError(
+             "trellis extent width differs from the local intermediate size"
+         )
+-    if int(codes.shape[0]) * _SLOT_CHANNELS != intermediate_size:
++    if not has_preassembled and int(codes.shape[0]) * _SLOT_CHANNELS != intermediate_size:
+         raise ValueError(
+             "codes first dimension must equal intermediate_size/32: "
+             f"got {int(codes.shape[0])} rows for I={intermediate_size}"
+@@ -913,21 +986,27 @@ def prepare_trellis_weights(
+     rates = _local_rate_matrix(
+         config, weights.rate, num_experts=num_experts, device=weights.rate.device
+     )
+-    bits = _symmetric_bits(config, rates, uniform_bits=source.uniform_bits)
+-    offsets = _bundle_offsets(bits, hidden_size)
+-    required_row_bytes = max(
+-        offset
+-        + _matrix_section_bytes(
+-            hidden_size, normalize_trellis_bits(bits[expert, projection].item())
+-        )
+-        for expert, expert_offsets in enumerate(offsets)
+-        for projection, offset in enumerate(expert_offsets)
++    bits = _symmetric_bits(
++        config,
++        rates,
++        uniform_bits=source.uniform_bits,
++        fc2_uniform_bits=source.fc2_uniform_bits,
+     )
+-    if int(codes.shape[1]) != required_row_bytes:
+-        raise ValueError(
+-            f"codes row_stride={int(codes.shape[1])} does not match the "
+-            f"canonical projection payload ({required_row_bytes} bytes)"
++    if not has_preassembled:
++        offsets = _bundle_offsets(bits, hidden_size)
++        required_row_bytes = max(
++            offset
++            + _matrix_section_bytes(
++                hidden_size, normalize_trellis_bits(bits[expert, projection].item())
++            )
++            for expert, expert_offsets in enumerate(offsets)
++            for projection, offset in enumerate(expert_offsets)
+         )
++        if int(codes.shape[1]) != required_row_bytes:
++            raise ValueError(
++                f"codes row_stride={int(codes.shape[1])} does not match the "
++                f"canonical projection payload ({required_row_bytes} bytes)"
++            )
+ 
+     def move_tensor(tensor: torch.Tensor | None) -> torch.Tensor | None:
+         if tensor is None:
+@@ -956,12 +1035,14 @@ def prepare_trellis_weights(
+         hidden_size=hidden_size,
+         device=device,
+     )
++    is_gated = is_gated_moe_activation(activation)
+     intermediate = _effective_intermediate_scales(
+         weights.intermediate_scales,
+         scale.intermediate_scales,
+         num_experts=num_experts,
+         intermediate_size=intermediate_size,
+         device=device,
++        is_gated=is_gated,
+     )
+     down_svh = _effective_output_scales(
+         weights.output_scales,
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/weights.py b/flashinfer/experimental/b12x/moe/fused_moe/weights.py
+index f05236d8..bc4263b1 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/weights.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/weights.py
+@@ -115,6 +115,8 @@ class TrellisWeights:
+     intermediate_scales: ScaleFactors
+     output_scales: ScaleFactors
+     expert_sign_patterns: torch.Tensor | None = None
++    preassembled_w13: torch.Tensor | None = None
++    preassembled_w2: torch.Tensor | None = None
+ 
+     def __post_init__(self) -> None:
+         if not isinstance(self.codes, torch.Tensor):

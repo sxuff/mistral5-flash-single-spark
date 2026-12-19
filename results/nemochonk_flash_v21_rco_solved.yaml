@@ -1,0 +1,79 @@
+# exl3-next v2.1 2D clamped-ReLU2 RCO recipe for mistralai/NemoChonk-Flash-422B-A24B-Preview
+# HyperFlare 1x Spark resident: 107.60 GiB (w/ FP8 embed + NVFP4 vision, 0 B swap)
+# Full EXL3 ckpt (BF16 embed+vision): 111.24 GiB | Routed avg: 1.9028 bpw
+# Pair histogram (36 MoE layers): {'(1.5,2)': 14, '(2,2)': 22}
+target_bpw: 1.9028
+head_bits: 6
+tensors:
+  # Attention (40x GDP + 12x Sparse MQA) & DSA indexers
+  "layers.*.attention.wq": 6
+  "layers.*.attention.wk": 6
+  "layers.*.attention.wv": 6
+  "layers.*.attention.wo": 6
+  "layers.*.attention.wo_gate": 6
+  "layers.*.attention.w_decay": 6
+  "layers.*.attention.w_beta": 6
+  "layers.*.attention.indexer.wq_b": 6
+  "layers.*.attention.indexer.wk": 6
+  # Dense FFNs (4 layers), Shared Experts (36 layers), Latent Projections (36 layers)
+  "layers.*.ffn.ffn.w1": 6
+  "layers.*.ffn.ffn.w2": 6
+  "layers.*.shared_experts.w1": 6
+  "layers.*.shared_experts.w2": 6
+  "layers.*.routed_expert_down_proj": 6
+  "layers.*.routed_expert_up_proj": 6
+  # Depth-3 MTP layer (1x MoE layer reused depth 3)
+  "mtp_linear": 6
+  "mtp_layers.*.attention.*": 6
+  "mtp_layers.*.shared_experts.*": 6
+  "mtp_layers.*.routed_expert_down_proj": 6
+  "mtp_layers.*.routed_expert_up_proj": 6
+  "mtp_layers.*.experts.*.w1": 3
+  "mtp_layers.*.experts.*.w2": 3
+  # Routed MoE experts (ungated clamped-ReLU2: w1=up, w2=down)
+  "layers.*.experts.*.w1": 1.5
+  "layers.*.experts.*.w2": 2
+  # MoE #00 (sublayer 05): (2, 2) = 2.000 bpw
+  "layers.5.experts.*.w1": 2
+  # MoE #01 (sublayer 07): (2, 2) = 2.000 bpw
+  "layers.7.experts.*.w1": 2
+  # MoE #02 (sublayer 09): (2, 2) = 2.000 bpw
+  "layers.9.experts.*.w1": 2
+  # MoE #03 (sublayer 12): (2, 2) = 2.000 bpw
+  "layers.12.experts.*.w1": 2
+  # MoE #04 (sublayer 14): (2, 2) = 2.000 bpw
+  "layers.14.experts.*.w1": 2
+  # MoE #05 (sublayer 16): (2, 2) = 2.000 bpw
+  "layers.16.experts.*.w1": 2
+  # MoE #06 (sublayer 19): (2, 2) = 2.000 bpw
+  "layers.19.experts.*.w1": 2
+  # MoE #07 (sublayer 21): (2, 2) = 2.000 bpw
+  "layers.21.experts.*.w1": 2
+  # MoE #08 (sublayer 23): (2, 2) = 2.000 bpw
+  "layers.23.experts.*.w1": 2
+  # MoE #09 (sublayer 26): (2, 2) = 2.000 bpw
+  "layers.26.experts.*.w1": 2
+  # MoE #10 (sublayer 28): (2, 2) = 2.000 bpw
+  "layers.28.experts.*.w1": 2
+  # MoE #12 (sublayer 33): (2, 2) = 2.000 bpw
+  "layers.33.experts.*.w1": 2
+  # MoE #25 (sublayer 63): (2, 2) = 2.000 bpw
+  "layers.63.experts.*.w1": 2
+  # MoE #26 (sublayer 65): (2, 2) = 2.000 bpw
+  "layers.65.experts.*.w1": 2
+  # MoE #28 (sublayer 70): (2, 2) = 2.000 bpw
+  "layers.70.experts.*.w1": 2
+  # MoE #29 (sublayer 72): (2, 2) = 2.000 bpw
+  "layers.72.experts.*.w1": 2
+  # MoE #30 (sublayer 74): (2, 2) = 2.000 bpw
+  "layers.74.experts.*.w1": 2
+  # MoE #31 (sublayer 77): (2, 2) = 2.000 bpw
+  "layers.77.experts.*.w1": 2
+  # MoE #32 (sublayer 79): (2, 2) = 2.000 bpw
+  "layers.79.experts.*.w1": 2
+  # MoE #33 (sublayer 81): (2, 2) = 2.000 bpw
+  "layers.81.experts.*.w1": 2
+  # MoE #34 (sublayer 84): (2, 2) = 2.000 bpw
+  "layers.84.experts.*.w1": 2
+  # MoE #35 (sublayer 86): (2, 2) = 2.000 bpw
+  "layers.86.experts.*.w1": 2

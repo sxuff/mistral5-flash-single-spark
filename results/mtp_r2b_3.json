@@ -1,0 +1,93 @@
+{
+  "label": "r2b_mtp3",
+  "domains": {
+    "prose": {
+      "prompt_tokens": 62,
+      "completion_tokens": 256,
+      "ttft_s": 0.3034,
+      "gen_s": 8.3233,
+      "prefill_tps": 204.33,
+      "decode_tps": 30.64,
+      "spec": {
+        "w1_rounds": 1.0,
+        "w1_ms": 54.83,
+        "w1_tok_per_round": 1.0,
+        "w2_rounds": 1.0,
+        "w2_ms": 64.41,
+        "w2_tok_per_round": 2.0,
+        "w4_rounds": 97.0,
+        "w4_ms": 85.43,
+        "w4_tok_per_round": 2.598,
+        "d1_accept": 0.735,
+        "d2_accept": 0.546,
+        "d3_accept": 0.32,
+        "avg_ms_per_round": 84.91,
+        "avg_tok_per_round": 2.576
+      }
+    },
+    "code": {
+      "prompt_tokens": 62,
+      "completion_tokens": 256,
+      "ttft_s": 0.3,
+      "gen_s": 9.0302,
+      "prefill_tps": 206.69,
+      "decode_tps": 28.24,
+      "spec": {
+        "w1_rounds": 1.0,
+        "w1_ms": 54.57,
+        "w1_tok_per_round": 1.0,
+        "w4_rounds": 106.0,
+        "w4_ms": 85.46,
+        "w4_tok_per_round": 2.396,
+        "d1_accept": 0.726,
+        "d2_accept": 0.396,
+        "d3_accept": 0.276,
+        "avg_ms_per_round": 85.17,
+        "avg_tok_per_round": 2.383
+      }
+    },
+    "math": {
+      "prompt_tokens": 87,
+      "completion_tokens": 256,
+      "ttft_s": 0.3305,
+      "gen_s": 6.655,
+      "prefill_tps": 263.24,
+      "decode_tps": 38.32,
+      "spec": {
+        "w2_rounds": 1.0,
+        "w2_ms": 67.92,
+        "w2_tok_per_round": 2.0,
+        "w4_rounds": 78.0,
+        "w4_ms": 85.49,
+        "w4_tok_per_round": 3.244,
+        "d1_accept": 0.924,
+        "d2_accept": 0.769,
+        "d3_accept": 0.551,
+        "avg_ms_per_round": 85.26,
+        "avg_tok_per_round": 3.228
+      }
+    },
+    "summary": {
+      "prompt_tokens": 1297,
+      "completion_tokens": 256,
+      "ttft_s": 0.9672,
+      "gen_s": 9.3588,
+      "prefill_tps": 1340.96,
+      "decode_tps": 27.25,
+      "spec": {
+        "w2_rounds": 2.0,
+        "w2_ms": 63.14,
+        "w2_tok_per_round": 2.0,
+        "w4_rounds": 110.0,
+        "w4_ms": 84.7,
+        "w4_tok_per_round": 2.282,
+        "d1_accept": 0.67,
+        "d2_accept": 0.391,
+        "d3_accept": 0.229,
+        "avg_ms_per_round": 84.31,
+        "avg_tok_per_round": 2.277
+      }
+    }
+  },
+  "mean_decode_tps": 31.11
+}

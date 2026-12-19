@@ -1,0 +1,19 @@
+{
+  "model": "NemoChonk-Flash-422B-A24B-Preview-EXL3-1.90bpw",
+  "tokens": 1029,
+  "avg_tps": 30.95,
+  "peak_tps": 39.11,
+  "peak_at_s": 26.61,
+  "ttft_ms": 312,
+  "decode_s": 33.216,
+  "server_timings": {
+    "source": "gx10-fe09 bench_r2.json (gb10-tp1-202612191432, MTP k=3)",
+    "prompt_n": 62,
+    "prompt_ms": 305,
+    "predicted_n": 1029,
+    "predicted_ms": 33214.9,
+    "predicted_per_second": 30.95,
+    "mtp_round_ms": 84.13,
+    "mtp_rounds": 404
+  }
+}
